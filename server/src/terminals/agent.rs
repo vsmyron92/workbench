@@ -489,6 +489,29 @@ pub fn workspace_dirs(data_dir: &Path, project_id: Option<&str>) -> Vec<String> 
     out
 }
 
+/// Whether `dir` is a folder Workbench made for its sessions: a Workspace folder
+/// (`data_dir/workspace/…`, `workspace_dirs`) or a conversation handed over
+/// (`data_dir/handoffs/…`, `failover`). A path that climbs (`..`) is none of them.
+pub fn is_own_folder(data_dir: &Path, dir: &str) -> bool {
+    let p = Path::new(dir);
+    !p.components().any(|c| matches!(c, std::path::Component::ParentDir)) && ["workspace", "handoffs"].iter().any(|sub| p.starts_with(data_dir.join(sub)))
+}
+
+/// Claude Code (2.1.330 to 2.1.332 checked; 2.1.325 did not) asks at every start and every
+/// resume whether to trust each `--add-dir` folder it has no trust recorded for ("Adding a new
+/// directory", with "No, exit" chosen). So Workbench's
+/// own folders (`is_own_folder`) go into the session's settings
+/// (`permissions.additionalDirectories`), which make them working folders the same way
+/// without the question. The user's own folders stay on the command line, where Claude Code
+/// asks as it would in a terminal. Returns the folders for the command line.
+pub fn own_folders_into_settings(settings: &mut Value, data_dir: &Path, dirs: Vec<String>) -> Vec<String> {
+    let (own, theirs): (Vec<String>, Vec<String>) = dirs.into_iter().partition(|d| is_own_folder(data_dir, d));
+    if !own.is_empty() {
+        settings["permissions"]["additionalDirectories"] = json!(own);
+    }
+    theirs
+}
+
 /// The value an agent environment gives `key` (the last assignment wins).
 fn env_value(env: &[(String, Option<String>)], key: &str) -> Option<String> {
     env.iter().rev().find(|(k, _)| k == key).and_then(|(_, v)| v.clone())
@@ -1302,7 +1325,8 @@ impl Terminals {
             return self.launch_claude_in_container(state, entry, prep, session, prompt, submit_prompt).await;
         }
         let Prepared { cwd, mut launch, project, provider, command, mut env, dir, token, add_dirs, avatar, again, restarted, .. } = prep;
-        // The Workspace folders go on the command line only; the record keeps the choice.
+        // The Workspace folders are for this launch only (in its settings, `own_folders_into_settings`);
+        // the record keeps the choice.
         launch.add_dirs = add_dirs;
         let cfg = state.config.read().agents.clone();
         let claude_dir = transcript::claude_dir(env_value(&env, "CLAUDE_CONFIG_DIR").as_deref());
@@ -1349,6 +1373,7 @@ impl Terminals {
         let base = state.local_base_url();
         let mut settings = session_settings(&format!("{base}/api/hooks/claude/{}", entry.id), &token, helper.as_deref(), statusline, permission_wait(&cfg));
         launch_settings(&mut settings, &launch, avatar);
+        launch.add_dirs = own_folders_into_settings(&mut settings, &state.paths.data_dir, std::mem::take(&mut launch.add_dirs));
         if let Some(m) = shared_memory_dir(&provider, &claude_dir, &cwd, &env) {
             settings["autoMemoryDirectory"] = Value::String(m.to_string_lossy().into_owned());
         }
@@ -4132,5 +4157,33 @@ mod tests {
         // Ids that are not plain names get only the home folder.
         assert_eq!(workspace_dirs(data.path(), Some("../etc")).len(), 1);
         assert_eq!(workspace_dirs(data.path(), None).len(), 1);
+    }
+
+    #[test]
+    fn workbench_folders_go_to_claude_settings_and_the_users_stay_on_the_command_line() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ws = workspace_dirs(d, Some("shop"));
+        let handoff = d.join("handoffs").join("abc").display().to_string();
+        let mine = tempfile::tempdir().unwrap().path().display().to_string();
+        // Folders that only look like Workbench's: a climb out, a sibling, the data folder itself.
+        let climb = d.join("workspace").join("..").join("..").join("etc").display().to_string();
+        let sibling = d.join("workspace-trash").display().to_string();
+        let whole = d.display().to_string();
+        assert!(ws.iter().all(|w| is_own_folder(d, w)) && is_own_folder(d, &handoff));
+        assert!(![&mine, &climb, &sibling, &whole].iter().any(|x| is_own_folder(d, x)));
+
+        // Next to an avatar's allowed tools, which stay.
+        let mut settings = json!({ "hooks": {}, "permissions": { "allow": ["mcp__workbench__avatar_say"] } });
+        let all: Vec<String> = [mine.clone()].into_iter().chain(ws.clone()).chain([handoff.clone(), climb.clone()]).collect();
+        let argv_dirs = own_folders_into_settings(&mut settings, d, all);
+        assert_eq!(argv_dirs, [mine, climb]);
+        let want: Vec<String> = ws.into_iter().chain([handoff]).collect();
+        assert_eq!(settings["permissions"], json!({ "allow": ["mcp__workbench__avatar_say"], "additionalDirectories": want }));
+
+        // Without any of its own folders, the settings get no permissions entry.
+        let mut plain = json!({ "hooks": {} });
+        assert_eq!(own_folders_into_settings(&mut plain, d, vec!["/srv/x".into()]), ["/srv/x"]);
+        assert!(plain.get("permissions").is_none(), "{plain}");
     }
 }

@@ -1057,7 +1057,8 @@ always for custom CLIs.
   is Claude Code or Codex: the user's and assistant's text with one line per tool call and no tool
   output (credentials masked by `permission::redact_patterns`), the first turn and as many of the
   latest as fit in 60 000 characters, written to `data_dir/handoffs/<random>/conversation.md`
-  (0600 in a 0700 folder, pruned after 14 days) that the new session may read (`--add-dir`), or
+  (0600 in a 0700 folder, pruned after 14 days) that the new session may read (`--add-dir`, for
+  Claude Code its settings: see "Workspace folders"), or
   inline in the prompt up to 7 000 characters (and always for a CLI that takes no folders). **notes**
   otherwise (`[agents] transfer = "notes"`, no file found, or a source CLI whose files are not read:
   Kimi, Gemini, Aider, custom): the short handoff. A step that fails falls to the next. The new
@@ -1073,9 +1074,17 @@ always for custom CLIs.
   provider's past conversations (`HistoryEntry.provider`, `lastMessage`).
   `GET /api/agents/defaults` adds `providers[]` (availability, install hint, what each
   supports, efforts, permission presets, defaults), `defaultProvider`, `providerWarnings`.
-- **Workspace folders.** Claude, Codex and Kimi sessions get `--add-dir` for
-  `data_dir/workspace/<project>` and `data_dir/workspace/home` (created 0700); Codex's
-  `--add-dir` makes them writable roots of its sandbox.
+- **Workspace folders.** Claude, Codex and Kimi sessions get `data_dir/workspace/<project>`
+  and `data_dir/workspace/home` (created 0700) as working folders. Codex and Kimi get them
+  as `--add-dir`, and Codex's `--add-dir` makes them writable roots of its sandbox. A Claude
+  session on this computer gets them in its settings file (`permissions.additionalDirectories`,
+  `agent::own_folders_into_settings`), and so does a handoff folder (`data_dir/handoffs/…`).
+  Claude Code (2.1.330 to 2.1.332 checked) asks at every start and resume whether to trust
+  each `--add-dir` folder without recorded trust ("Adding a new directory", "No, exit"
+  chosen). Through the settings the folders are working folders without that question
+  (checked against 2.1.332, `--restricted` included). Folders the user names (`[agent]
+  add_dirs`, a request's `addDirs`) stay `--add-dir`, so Claude Code asks about them as it
+  would in a terminal.
 - **Claude Code:** unchanged (hooks, status line, transcript).
 - **Codex** (verified against codex-cli 0.157.1 `--help` and source): `codex [resume|fork]
   [--no-daemon] [--no-alt-screen] -c mcp_servers.workbench.url=… -c
