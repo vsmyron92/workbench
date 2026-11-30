@@ -811,6 +811,11 @@ async fn an_ultracode_session_has_the_setting_keeps_it_when_restarted_and_starts
     let argv = t.info(&u.id).unwrap().argv;
     assert!(argv.windows(2).any(|w| w == ["--effort", "max"]) && !argv.iter().any(|a| a.contains("ultracode")), "{argv:?}");
     assert_eq!(log_lines(&log, "SETTINGS"), ["SETTINGS ultracode=True"]);
+    // The Workspace folders come in the settings, not as `--add-dir`: Claude Code would ask to
+    // trust each of those at every start and resume.
+    let ws = state.paths.data_dir.join("workspace");
+    assert_eq!(log_lines(&log, "DIRS"), [format!("DIRS {} {}", ws.join(&pid).display(), ws.join("home").display())]);
+    assert!(!argv.iter().any(|a| a == "--add-dir"), "{argv:?}");
 
     // Not asking for it leaves the key out, so the user's own settings decide.
     let plain = t.spawn_agent(&state, ask(None)).await.unwrap();

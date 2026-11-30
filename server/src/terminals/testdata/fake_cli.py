@@ -260,9 +260,11 @@ def claude(args):
     # Claude Code's `ultracode` setting, which Workbench writes for a session started with it.
     log("FAKE_CLAUDE_LOG", "SETTINGS ultracode=" + str(loaded.get("ultracode", "<unset>")))
     # The tools Workbench allows without a permission request (`permissions.allow`): the avatar
-    # tools of a session with an avatar. A session without one has no `permissions` at all.
-    permissions = loaded.get("permissions")
-    log("FAKE_CLAUDE_LOG", "ALLOW " + ("<unset>" if permissions is None else " ".join(permissions.get("allow", []))))
+    # tools of a session with an avatar. A session without one has no allow list at all.
+    permissions = loaded.get("permissions") or {}
+    log("FAKE_CLAUDE_LOG", "ALLOW " + ("<unset>" if "allow" not in permissions else " ".join(permissions["allow"])))
+    # Workbench's own folders (`permissions.additionalDirectories`), which are not `--add-dir`.
+    log("FAKE_CLAUDE_LOG", "DIRS " + " ".join(permissions.get("additionalDirectories", ["<unset>"])))
     # What the session was started with: its command line (a prompt may span lines), and the
     # environment that decides which account or model server it talks to.
     log("FAKE_CLAUDE_LOG", "ARGS " + " ".join(args).replace("\n", " / "))

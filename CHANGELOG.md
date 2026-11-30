@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.23.1 - 2026-11-30
+
+- **No more "Adding a new directory" question when a Claude Code session starts or resumes.** Recent Claude
+  Code (2.1.330 and later) asks whether to trust each folder given with `--add-dir`, at every start and every
+  resume, with "No, exit" chosen. Workbench gave every session its Workspace folders that way
+  (`~/.local/share/workbench/workspace/<project>` and `…/home`), so each session asked twice. A Claude Code
+  session on this computer now gets them in its settings file instead (`permissions.additionalDirectories`):
+  they are working folders as before, without the question. So does the folder holding a conversation that
+  was moved over from another CLI. Folders you name yourself (`[agent] add_dirs`, or added when starting a
+  session) are still passed with `--add-dir`, so Claude Code asks about those as it would in a terminal.
+  Codex, Kimi and sessions in a dev container are unchanged.
+
 ## 0.23.0 - 2026-11-24
 
 Avatars: an agent session can have a live character of its own that walks about the Workbench window. The
