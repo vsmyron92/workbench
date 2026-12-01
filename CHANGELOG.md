@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.23.2 - 2026-12-01
+
+- **Agent terminals scroll smoothly on a phone, and a quick swipe keeps going.** A touch drag in an agent
+  session's terminal is now applied once per screen frame instead of at every touch event, so the view no
+  longer stutters behind the finger. Lifting the finger mid-swipe carries the scroll on and slows it down,
+  as a page scrolls natively; touching again stops it, and it stops at the start or end of the history. A
+  full-screen program in the terminal (one that takes mouse input) gets the same motion as wheel steps.
+  The terminal still moves a whole line at a time.
+
 ## 0.23.1 - 2026-11-30
 
 - **No more "Adding a new directory" question when a Claude Code session starts or resumes.** Recent Claude
