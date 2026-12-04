@@ -7,6 +7,8 @@
 //!   `{batch: [...]}` for several.
 //! * `POST view {series: [names], from, to, buckets}` → what a plot of that width draws;
 //!   `POST stats {series, from?, to?}`; `POST export {series, from?, to?}` → CSV.
+//! * `POST iq {kind, signals: [{i, q?}], iq: {…}, from?, to?, width, height}` → what an I/Q plot
+//!   (constellation, spectrum, waterfall, eye) of that size draws of the window (`super::iq`).
 //! * `GET plots`, `POST plots {title?, series?|lanes?, …}` (a new plot; lanes made from the
 //!   series when only they are given), `PUT plots/{id}`, `DELETE plots/{id}`.
 //! * `GET|POST sources`, `POST sources/{id}/stop`, `DELETE sources/{id}`: followed files.
@@ -24,7 +26,8 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
-use super::plots::{self, Lane, PlotConfig, Trace};
+use super::iq;
+use super::plots::{self, IqOpts, Lane, PlotConfig, PlotKind, Signal, Trace};
 use super::sources;
 use super::store::{AppendReq, ClearTarget, DefineOpts, MAX_BATCH, clean_names};
 use crate::app::AppState;
@@ -46,6 +49,7 @@ pub fn router() -> Router<AppState> {
         .route(&format!("{b}/view"), post(view))
         .route(&format!("{b}/stats"), post(stats))
         .route(&format!("{b}/export"), post(export))
+        .route(&format!("{b}/iq"), post(iq_view))
         .route(&format!("{b}/plots"), get(plots_list).post(plots_create))
         .route(&format!("{b}/plots/{{id}}"), put(plots_put).delete(plots_delete))
         .route(&format!("{b}/sources"), get(sources_list).post(sources_start))
@@ -195,6 +199,49 @@ async fn export(State(state): State<AppState>, Path(pid): Path<String>, Json(bod
     Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8"), (header::CONTENT_DISPOSITION, "attachment; filename=\"workbench-data.csv\"")], csv))
 }
 
+/// What an I/Q analysis is asked: the plot's kind, signals and options (checked as a plot's are),
+/// the window and the size it is drawn at.
+pub(super) fn iq_ask(body: &Value) -> ApiResult<(iq::Ask, Vec<Signal>)> {
+    let kind = match body.get("kind").and_then(Value::as_str) {
+        Some(k) => PlotKind::parse(k).ok_or_else(|| ApiError::bad_request(format!("kind: constellation, spectrum, waterfall or eye, not {k:?}")))?,
+        None => return Err(ApiError::bad_request("kind: constellation, spectrum, waterfall or eye")),
+    };
+    if kind == PlotKind::Time {
+        return Err(ApiError::bad_request("a time plot is drawn from `view`, not `iq`"));
+    }
+    let signals: Vec<Signal> = serde_json::from_value(body.get("signals").cloned().unwrap_or(Value::Null)).map_err(|_| ApiError::bad_request("signals: [{i, q?}]"))?;
+    let opts: IqOpts = match body.get("iq") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| ApiError::bad_request(format!("iq: {e}")))?,
+        _ => IqOpts::default(),
+    };
+    // Held to the rules of a plot of this kind.
+    let checked = PlotConfig { id: "iq".into(), kind, signals, iq: opts, ..PlotConfig::default() }.validated()?;
+    let size = |k: &str, d: u64| body.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096) as usize;
+    let ask = iq::Ask {
+        kind,
+        opts: checked.iq,
+        from: num(body, "from")?.unwrap_or(f64::NEG_INFINITY),
+        to: num(body, "to")?.unwrap_or(f64::INFINITY),
+        width: size("width", 600),
+        height: size("height", 400),
+    };
+    Ok((ask, checked.signals))
+}
+
+/// Analyse I/Q signals as `iq_ask` says: the samples are copied out of the store, then worked on
+/// off the async workers.
+pub(super) async fn iq_run(state: &AppState, pid: &str, ask: iq::Ask, signals: &[Signal]) -> ApiResult<Value> {
+    let (budget, chunk) = ask.extraction();
+    let inputs = state.data.iq_inputs(state, pid, signals, ask.from, ask.to, budget, chunk);
+    tokio::task::spawn_blocking(move || iq::analyze(&ask, inputs)).await.map_err(|_| ApiError::internal("the analysis failed"))
+}
+
+async fn iq_view(State(state): State<AppState>, Path(pid): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    project(&state, &pid)?;
+    let (ask, signals) = iq_ask(&body)?;
+    Ok(Json(iq_run(&state, &pid, ask, &signals).await?))
+}
+
 // ---------------------------------------------------------------- plots
 
 async fn plots_list(State(state): State<AppState>, Path(pid): Path<String>) -> ApiResult<Json<Value>> {
@@ -241,6 +288,53 @@ pub(super) fn plot_from_spec(state: &AppState, pid: &str, id: &str, spec: &Value
     if let Some(t) = spec.get("title").and_then(Value::as_str) {
         p.title = t.to_string();
     }
+    if let Some(k) = spec.get("kind").and_then(Value::as_str) {
+        let kind = PlotKind::parse(k).ok_or_else(|| ApiError::bad_request(format!("kind: time, constellation, spectrum, waterfall or eye, not {k:?}")))?;
+        if kind != p.kind {
+            // Between lanes and I/Q signals what the old plot drew goes; between I/Q kinds the
+            // signals stay (a waterfall keeps the first), as the plot's own kind menu does.
+            if kind == PlotKind::Time || p.kind == PlotKind::Time {
+                p.lanes.clear();
+                p.markers.clear();
+                p.signals.clear();
+            } else if kind == PlotKind::Waterfall {
+                p.signals.truncate(1);
+            }
+            p.kind = kind;
+        }
+    }
+    iq_spec(spec, &mut p.iq)?;
+    if p.kind != PlotKind::Time {
+        if spec.get("lanes").is_some() || spec.get("markers").is_some() {
+            return Err(ApiError::bad_request(format!("a {} plot has signals (i and q), not lanes or markers", p.kind.word())));
+        }
+        if let Some(Value::Array(list)) = spec.get("signals") {
+            p.signals = list.iter().map(signal_from).collect::<ApiResult<_>>()?;
+        } else if let Some(i) = spec.get("i").and_then(Value::as_str) {
+            p.signals = vec![Signal { i: i.to_string(), q: spec.get("q").and_then(Value::as_str).unwrap_or("").to_string(), ..Signal::default() }];
+        } else if spec.get("series").is_some() {
+            p.signals = vec![signal_of_names(&names_of(spec, "series")?)?];
+        }
+        let remove = names_of(spec, "remove")?;
+        p.signals.retain(|sg| !remove.contains(&sg.i) && !remove.contains(&sg.q));
+        let add = names_of(spec, "add")?;
+        if !add.is_empty() {
+            p.signals.push(signal_of_names(&add)?);
+        }
+        if let Some(v) = num(spec, "span")? {
+            p.span = v;
+        }
+        if let Some(b) = spec.get("follow").and_then(Value::as_bool) {
+            p.follow = b;
+        }
+        if let Some(b) = spec.get("linked").and_then(Value::as_bool) {
+            p.linked = b;
+        }
+        if !existed && p.signals.is_empty() {
+            return Err(ApiError::bad_request(format!("a {} plot needs a signal: `i` and `q` (series names), or `signals: [{{i, q}}]`", p.kind.word())));
+        }
+        return Ok(p);
+    }
     let info = |n: &str| state.data.kind_and_unit(state, pid, n);
     if let Some(Value::Array(lanes)) = spec.get("lanes") {
         p.lanes = lanes.iter().map(lane_from).collect::<ApiResult<_>>()?;
@@ -277,6 +371,83 @@ pub(super) fn plot_from_spec(state: &AppState, pid: &str, id: &str, spec: &Value
         return Err(ApiError::bad_request("a plot needs series: pass `series` (names) or `lanes`"));
     }
     Ok(p)
+}
+
+/// A signal as a sender gives it: `{i, q?}`, `[i, q]` or a series name (a real signal).
+fn signal_from(v: &Value) -> ApiResult<Signal> {
+    match v {
+        Value::String(s) => Ok(Signal { i: s.clone(), ..Signal::default() }),
+        Value::Array(l) => signal_of_names(&l.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()),
+        Value::Object(_) => Ok(Signal {
+            i: v.get("i").and_then(Value::as_str).ok_or_else(|| ApiError::bad_request("a signal is {i, q?}: the in-phase series and the quadrature one"))?.to_string(),
+            q: v.get("q").and_then(Value::as_str).unwrap_or("").to_string(),
+            color: v.get("color").and_then(Value::as_u64).unwrap_or(0).min(255) as u8,
+            hidden: v.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        _ => Err(ApiError::bad_request("a signal is {i, q?}")),
+    }
+}
+
+/// One name: a real signal; two: in-phase and quadrature.
+fn signal_of_names(names: &[String]) -> ApiResult<Signal> {
+    match names {
+        [i] => Ok(Signal { i: i.clone(), ..Signal::default() }),
+        [i, q] => Ok(Signal { i: i.clone(), q: q.clone(), ..Signal::default() }),
+        _ => Err(ApiError::bad_request("an I/Q signal is two series (in-phase, quadrature) or one real series")),
+    }
+}
+
+/// The analysis options a sender gives, flat (`fft`, `centerHz`, …) or under `iq`, over `o`. A key
+/// given as null goes back to its default.
+pub(super) fn iq_spec(spec: &Value, o: &mut IqOpts) -> ApiResult<()> {
+    let nested = spec.get("iq").filter(|v| v.is_object());
+    for src in [Some(spec), nested].into_iter().flatten() {
+        let opt = |keys: &[&str]| -> ApiResult<Option<Option<f64>>> {
+            for k in keys {
+                match src.get(*k) {
+                    None => continue,
+                    Some(Value::Null) => return Ok(Some(None)),
+                    Some(x) => return x.as_f64().map(|f| Some(Some(f))).ok_or_else(|| ApiError::bad_request(format!("{k} is a number"))),
+                }
+            }
+            Ok(None)
+        };
+        let text = |k: &str| src.get(k).map(|v| v.as_str().unwrap_or("").to_string());
+        if let Some(v) = opt(&["fft", "fftSize"])? {
+            o.fft = v.map_or(0, |f| f.clamp(0.0, 1e9) as u32);
+        }
+        if let Some(w) = text("window") {
+            o.window = w;
+        }
+        if let Some(v) = opt(&["centerHz", "center", "centerFrequency"])? {
+            o.center = v.unwrap_or(0.0);
+        }
+        if let Some(v) = opt(&["sampleRate", "rate"])? {
+            o.rate = v;
+        }
+        if let Some(v) = opt(&["symbolRate"])? {
+            o.symbol_rate = v;
+        }
+        if let Some(m) = text("modulation") {
+            o.modulation = m;
+        }
+        if let Some(v) = opt(&["dbMin"])? {
+            o.db_min = v;
+        }
+        if let Some(v) = opt(&["dbMax"])? {
+            o.db_max = v;
+        }
+        if let Some(v) = opt(&["scale"])? {
+            o.scale = v;
+        }
+        if let Some(Value::String(st)) = src.get("style") {
+            o.style = st.clone();
+        }
+        if let Some(v) = opt(&["points"])? {
+            o.points = v.map_or(0, |f| f.clamp(0.0, 1e9) as u32);
+        }
+    }
+    Ok(())
 }
 
 async fn plots_create(State(state): State<AppState>, Path(pid): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<PlotConfig>> {

@@ -1,7 +1,7 @@
 // REST of the data slice (server/src/data/routes.rs).
 
 import { api } from '@/api/client'
-import type { PlotConfig, RangeStats, SeriesInfo, SeriesView, Snapshot, SourceInfo } from './types'
+import type { IqOpts, IqResponse, PlotConfig, PlotKind, RangeStats, SeriesInfo, SeriesView, Signal, Snapshot, SourceInfo } from './types'
 
 const enc = encodeURIComponent
 const base = (pid: string) => `/api/projects/${enc(pid)}/data`
@@ -14,10 +14,13 @@ export const dataApi = {
   define: (pid: string, body: Partial<SeriesInfo> & { name: string }) => api.put<SeriesInfo>(`${base(pid)}/series`, body),
   clear: (pid: string, names: string[]) => api.post<{ cleared: string[] }>(`${base(pid)}/series/clear`, { names }),
   remove: (pid: string, names: string[]) => api.post<{ deleted: string[] }>(`${base(pid)}/series/delete`, { names }),
-  createPlot: (pid: string, body: { title?: string; series?: string[]; span?: number }) => api.post<PlotConfig>(`${base(pid)}/plots`, body),
+  createPlot: (pid: string, body: { title?: string; series?: string[]; span?: number; kind?: PlotKind; signals?: Pick<Signal, 'i' | 'q'>[] } & Partial<IqOpts>) => api.post<PlotConfig>(`${base(pid)}/plots`, body),
   putPlot: (pid: string, plot: PlotConfig) => api.put<PlotConfig>(`${base(pid)}/plots/${enc(plot.id)}`, plot),
   deletePlot: (pid: string, id: string) => api.del<{ ok: boolean }>(`${base(pid)}/plots/${enc(id)}`),
-  follow: (pid: string, body: { path: string; follow?: boolean; format?: string; rate?: number }) => api.post<SourceInfo>(`${base(pid)}/sources`, body),
+  follow: (pid: string, body: { path: string; follow?: boolean; format?: string; rate?: number; sampleFormat?: string }) => api.post<SourceInfo>(`${base(pid)}/sources`, body),
+  /** Analyse I/Q signals over a window, at the size of the plot that draws them. */
+  iq: (pid: string, body: { kind: PlotKind; signals: Pick<Signal, 'i' | 'q'>[]; iq: IqOpts; from: number; to: number; width: number; height: number }, signal?: AbortSignal) =>
+    api.post<IqResponse>(`${base(pid)}/iq`, body, undefined, signal),
   stopSource: (pid: string, id: string) => api.post<{ ok: boolean }>(`${base(pid)}/sources/${enc(id)}/stop`),
   removeSource: (pid: string, id: string) => api.del<{ ok: boolean }>(`${base(pid)}/sources/${enc(id)}`),
   /** CSV of series over a window, as text (saved by the caller). */

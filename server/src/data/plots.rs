@@ -5,6 +5,12 @@
 //!
 //! A plot only *names* series. It can be made before the series has a sample (an agent starts
 //! the capture and the plot together), and it keeps working across a clear or a restart.
+//!
+//! A plot of another `kind` analyses I/Q signals over the window in view instead of drawing lanes:
+//! a **constellation** (Q against I), a **spectrum** (power against frequency), a **waterfall**
+//! (the spectrum over time) or an **eye** diagram (the signal folded over two symbol periods). Its
+//! `signals` pair an in-phase series with a quadrature one, or name one real series (`q` empty),
+//! and `iq` says how it is analysed (`super::iq` computes it).
 
 use std::collections::HashSet;
 
@@ -27,6 +33,162 @@ const MAX_LANE_TITLE: usize = 60;
 /// The longest span a following plot shows, seconds (a day).
 pub const MAX_SPAN: f64 = 86_400.0;
 pub const MIN_SPAN: f64 = 1.0e-6;
+/// Signals an I/Q plot overlays.
+pub const MAX_SIGNALS: usize = 4;
+/// FFT lengths an I/Q plot may ask for (powers of two).
+pub const MIN_FFT: u32 = 64;
+pub const MAX_FFT: u32 = 16_384;
+/// Points a constellation draws as dots or a vector at most.
+pub const MAX_POINTS: u32 = 20_000;
+pub const WINDOWS: &[&str] = &["hann", "hamming", "blackman", "flattop", "rect"];
+pub const MODULATIONS: &[&str] = &["bpsk", "qpsk", "8psk", "16qam", "64qam"];
+pub const STYLES: &[&str] = &["density", "dots", "vector"];
+
+/// What a plot draws.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PlotKind {
+    /// Lanes of traces under one time axis.
+    #[default]
+    Time,
+    /// Q against I: where the samples (symbols) of a modulated signal fall.
+    Constellation,
+    /// Power against frequency (an averaged FFT of the window).
+    Spectrum,
+    /// The spectrum over time: frequency across, time down, power as shade.
+    Waterfall,
+    /// The signal folded over two symbol periods, drawn on top of itself.
+    Eye,
+}
+
+impl PlotKind {
+    pub fn parse(s: &str) -> Option<PlotKind> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "time" | "lanes" | "timeline" => Some(PlotKind::Time),
+            "constellation" | "iq" | "i/q" | "scatter" | "xy" => Some(PlotKind::Constellation),
+            "spectrum" | "fft" | "psd" => Some(PlotKind::Spectrum),
+            "waterfall" | "spectrogram" => Some(PlotKind::Waterfall),
+            "eye" | "eye diagram" => Some(PlotKind::Eye),
+            _ => None,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            PlotKind::Time => "time",
+            PlotKind::Constellation => "constellation",
+            PlotKind::Spectrum => "spectrum",
+            PlotKind::Waterfall => "waterfall",
+            PlotKind::Eye => "eye",
+        }
+    }
+}
+
+/// One signal of an I/Q plot: an in-phase and a quadrature series sampled together, or one real
+/// series (`q` empty: a probe waveform's spectrum, a baseband eye).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Signal {
+    pub i: String,
+    pub q: String,
+    /// The chart colour, 1–8 (`--plot-N`).
+    pub color: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+impl Signal {
+    /// `I / Q`, or the real series' name.
+    pub fn label(&self) -> String {
+        if self.q.is_empty() { self.i.clone() } else { format!("{} / {}", self.i, self.q) }
+    }
+}
+
+/// How an I/Q plot analyses the samples of its window. Empty and `None` fields take defaults.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IqOpts {
+    /// FFT length (spectrum, waterfall): a power of two from 64 to 16384; 0: 1024.
+    pub fft: u32,
+    /// Window function: hann (default), hamming, blackman (4-term Blackman-Harris), flattop, rect.
+    pub window: String,
+    /// The RF centre frequency, Hz: added to every frequency shown (baseband is around 0).
+    pub center: f64,
+    /// Samples per second; empty: the series' `rate`, else what its times say.
+    pub rate: Option<f64>,
+    /// Symbols per second: the eye diagram's period, and where symbols are taken for EVM.
+    pub symbol_rate: Option<f64>,
+    /// The ideal constellation drawn and measured against: bpsk, qpsk, 8psk, 16qam, 64qam; empty: none.
+    pub modulation: String,
+    /// Fixed ends of the power axis (spectrum) or shade (waterfall), dB; empty: fitted.
+    pub db_min: Option<f64>,
+    pub db_max: Option<f64>,
+    /// Half the width of the I and Q axes (constellation) or of the value axis (eye); empty: fitted.
+    pub scale: Option<f64>,
+    /// Constellation: `density` (every sample of the window, shaded by how many fall there; the
+    /// default), `dots` (the newest `points`), `vector` (the newest `points`, joined in time order).
+    pub style: String,
+    /// Samples the dots and vector styles show (default 2000).
+    pub points: u32,
+}
+
+impl IqOpts {
+    pub fn validated(mut self) -> Result<IqOpts, ApiError> {
+        let bad = |m: String| Err(ApiError::bad_request(m));
+        if self.fft != 0 && !(self.fft.is_power_of_two() && (MIN_FFT..=MAX_FFT).contains(&self.fft)) {
+            return bad(format!("fft: a power of two from {MIN_FFT} to {MAX_FFT}"));
+        }
+        self.window = self.window.trim().to_ascii_lowercase();
+        if self.window == "hanning" {
+            self.window = "hann".into();
+        }
+        if matches!(self.window.as_str(), "rectangular" | "none" | "boxcar") {
+            self.window = "rect".into();
+        }
+        if matches!(self.window.as_str(), "blackman-harris" | "blackmanharris") {
+            self.window = "blackman".into();
+        }
+        if !self.window.is_empty() && !WINDOWS.contains(&self.window.as_str()) {
+            return bad(format!("window: one of {}", WINDOWS.join(", ")));
+        }
+        if !self.center.is_finite() || self.center.abs() > 1.0e13 {
+            return bad("center: a frequency in Hz".into());
+        }
+        for (v, what) in [(self.rate, "rate"), (self.symbol_rate, "symbolRate")] {
+            if v.is_some_and(|r| !(r.is_finite() && r > 0.0 && r <= 1.0e13)) {
+                return bad(format!("{what}: per second, above zero"));
+            }
+        }
+        self.modulation = self.modulation.trim().to_ascii_lowercase().replace(['-', ' ', '_'], "");
+        if matches!(self.modulation.as_str(), "none" | "off") {
+            self.modulation.clear();
+        }
+        if !self.modulation.is_empty() && !MODULATIONS.contains(&self.modulation.as_str()) {
+            return bad(format!("modulation: one of {}, or empty", MODULATIONS.join(", ")));
+        }
+        for (v, what) in [(self.db_min, "dbMin"), (self.db_max, "dbMax")] {
+            if v.is_some_and(|x| !(x.is_finite() && x.abs() <= 400.0)) {
+                return bad(format!("{what}: decibels, -400 to 400"));
+            }
+        }
+        if let (Some(lo), Some(hi)) = (self.db_min, self.db_max) {
+            if lo >= hi {
+                return bad("dbMin must be below dbMax".into());
+            }
+        }
+        if self.scale.is_some_and(|s| !(s.is_finite() && s > 0.0 && s <= 1.0e15)) {
+            return bad("scale: half the axis width, above zero".into());
+        }
+        self.style = self.style.trim().to_ascii_lowercase();
+        if !self.style.is_empty() && !STYLES.contains(&self.style.as_str()) {
+            return bad(format!("style: one of {}", STYLES.join(", ")));
+        }
+        if self.points > MAX_POINTS {
+            return bad(format!("points: at most {MAX_POINTS}"));
+        }
+        Ok(self)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -72,11 +234,17 @@ pub struct PlotConfig {
     pub linked: bool,
     /// Events series drawn as vertical lines through every lane.
     pub markers: Vec<String>,
+    /// What the plot draws: lanes (`time`) or an analysis of I/Q signals.
+    pub kind: PlotKind,
+    /// The signals of an I/Q plot (a time plot has lanes instead).
+    pub signals: Vec<Signal>,
+    /// How an I/Q plot analyses its window.
+    pub iq: IqOpts,
 }
 
 impl Default for PlotConfig {
     fn default() -> Self {
-        PlotConfig { id: String::new(), title: String::new(), lanes: vec![], span: 10.0, follow: true, linked: true, markers: vec![] }
+        PlotConfig { id: String::new(), title: String::new(), lanes: vec![], span: 10.0, follow: true, linked: true, markers: vec![], kind: PlotKind::Time, signals: vec![], iq: IqOpts::default() }
     }
 }
 
@@ -171,6 +339,43 @@ impl PlotConfig {
         if total > MAX_TRACES {
             return bad(format!("at most {MAX_TRACES} series in a plot"));
         }
+        self.iq = self.iq.validated()?;
+        if self.kind == PlotKind::Time {
+            if !self.signals.is_empty() {
+                return bad("a time plot has lanes, not signals: give it kind constellation, spectrum, waterfall or eye".into());
+            }
+        } else {
+            let k = self.kind.word();
+            if !self.lanes.is_empty() || !self.markers.is_empty() {
+                return bad(format!("a {k} plot has signals (i and q), not lanes or markers"));
+            }
+            if self.signals.is_empty() {
+                return bad(format!("a {k} plot needs a signal: i (and q) series"));
+            }
+            if self.signals.len() > MAX_SIGNALS {
+                return bad(format!("at most {MAX_SIGNALS} signals in a plot"));
+            }
+            if self.kind == PlotKind::Waterfall && self.signals.len() > 1 {
+                return bad("a waterfall shows one signal".into());
+            }
+            let mut pairs = HashSet::new();
+            for sg in &mut self.signals {
+                sg.i = valid_name(&sg.i)?;
+                sg.q = if sg.q.trim().is_empty() { String::new() } else { valid_name(&sg.q)? };
+                if sg.q == sg.i {
+                    return bad(format!("{}: i and q are two different series", sg.i));
+                }
+                if self.kind == PlotKind::Constellation && sg.q.is_empty() {
+                    return bad(format!("{}: a constellation needs a quadrature series (q) beside i", sg.i));
+                }
+                if !pairs.insert((sg.i.clone(), sg.q.clone())) {
+                    return bad(format!("{} is in the plot twice", sg.label()));
+                }
+                if sg.color > COLORS {
+                    return bad(format!("{}: a colour from 1 to {COLORS}", sg.label()));
+                }
+            }
+        }
         let mut marks = HashSet::new();
         for m in &mut self.markers {
             *m = valid_name(m)?;
@@ -184,16 +389,17 @@ impl PlotConfig {
         Ok(self)
     }
 
-    /// Series the plot draws, lanes first, then markers.
+    /// Series the plot draws, lanes first, then markers; an I/Q plot's in-phase and quadrature series.
     pub fn series_names(&self) -> Vec<&str> {
-        self.lanes.iter().flat_map(|l| l.traces.iter().map(|t| t.series.as_str())).chain(self.markers.iter().map(String::as_str)).collect()
+        let iq = self.signals.iter().flat_map(|s| [s.i.as_str(), s.q.as_str()]).filter(|n| !n.is_empty());
+        self.lanes.iter().flat_map(|l| l.traces.iter().map(|t| t.series.as_str())).chain(self.markers.iter().map(String::as_str)).chain(iq).collect()
     }
 
     /// Give every trace without a colour the next free one among the plot's coloured traces.
     /// Digital and events traces stay uncoloured (the viewer draws them in the text colour);
     /// a series the project does not have yet counts as analog.
     pub fn assign_colors(&mut self, kind_of: &dyn Fn(&str) -> Option<Kind>) {
-        let mut used: HashSet<u8> = self.lanes.iter().flat_map(|l| &l.traces).filter(|t| t.color != 0).map(|t| t.color).collect();
+        let mut used: HashSet<u8> = self.lanes.iter().flat_map(|l| &l.traces).map(|t| t.color).chain(self.signals.iter().map(|s| s.color)).filter(|c| *c != 0).collect();
         let mut next = 0usize;
         for t in self.lanes.iter_mut().flat_map(|l| l.traces.iter_mut()) {
             if t.color != 0 {
@@ -210,10 +416,26 @@ impl PlotConfig {
             });
             used.insert(t.color);
         }
+        for sg in self.signals.iter_mut().filter(|s| s.color == 0) {
+            sg.color = (1..=COLORS).find(|c| !used.contains(c)).unwrap_or(1);
+            used.insert(sg.color);
+        }
     }
 
     /// What a list of plots shows an agent or a script.
     pub fn summary(&self) -> Value {
+        if self.kind != PlotKind::Time {
+            return json!({
+                "id": self.id,
+                "title": self.title,
+                "kind": self.kind,
+                "signals": self.signals.iter().map(|s| json!({ "i": s.i, "q": s.q })).collect::<Vec<_>>(),
+                "iq": self.iq,
+                "span": self.span,
+                "follow": self.follow,
+                "linked": self.linked,
+            });
+        }
         json!({
             "id": self.id,
             "title": self.title,
@@ -342,6 +564,60 @@ mod tests {
         let shape: Vec<Vec<&str>> = lanes.iter().map(|l| l.traces.iter().map(|t| t.series.as_str()).collect()).collect();
         assert_eq!(shape, vec![vec!["i1", "i2"], vec!["v"], vec!["raw"], vec!["ghost"], vec!["clk"], vec!["mosi"], vec!["marks"]]);
         assert!(plot(lanes).validated().is_ok());
+    }
+
+    fn iq_plot(kind: PlotKind, signals: Vec<Signal>) -> PlotConfig {
+        PlotConfig { id: "rf".into(), title: "RF".into(), kind, signals, ..PlotConfig::default() }
+    }
+
+    fn sig(i: &str, q: &str) -> Signal {
+        Signal { i: i.into(), q: q.into(), ..Signal::default() }
+    }
+
+    #[test]
+    fn iq_plots_hold_signals_and_their_options_are_checked() {
+        let p = iq_plot(PlotKind::Constellation, vec![sig("I", "Q")]).validated().unwrap();
+        assert_eq!(p.series_names(), vec!["I", "Q"]);
+        let e = |p: PlotConfig| p.validated().unwrap_err().message;
+        assert!(e(iq_plot(PlotKind::Constellation, vec![sig("I", "")])).contains("quadrature"));
+        assert!(e(iq_plot(PlotKind::Spectrum, vec![])).contains("needs a signal"));
+        assert!(e(iq_plot(PlotKind::Waterfall, vec![sig("a", "b"), sig("c", "")])).contains("one signal"));
+        assert!(e(iq_plot(PlotKind::Spectrum, vec![sig("a", "a")])).contains("different"));
+        assert!(e(iq_plot(PlotKind::Spectrum, vec![sig("a", "b"), sig("a", "b")])).contains("twice"));
+        assert!(e(PlotConfig { lanes: vec![lane(&["x"])], ..iq_plot(PlotKind::Eye, vec![sig("a", "")]) }).contains("not lanes"));
+        assert!(e(PlotConfig { signals: vec![sig("a", "b")], ..plot(vec![]) }).contains("time plot"));
+        let with = |iq: IqOpts| PlotConfig { iq, ..iq_plot(PlotKind::Spectrum, vec![sig("a", "")]) };
+        assert!(e(with(IqOpts { fft: 1000, ..IqOpts::default() })).contains("power of two"));
+        assert!(e(with(IqOpts { fft: 32, ..IqOpts::default() })).contains("power of two"));
+        assert!(e(with(IqOpts { window: "kaiser".into(), ..IqOpts::default() })).contains("window"));
+        assert!(e(with(IqOpts { modulation: "256qam".into(), ..IqOpts::default() })).contains("modulation"));
+        assert!(e(with(IqOpts { db_min: Some(0.0), db_max: Some(-10.0), ..IqOpts::default() })).contains("below"));
+        assert!(e(with(IqOpts { rate: Some(0.0), ..IqOpts::default() })).contains("rate"));
+        assert!(e(with(IqOpts { style: "bars".into(), ..IqOpts::default() })).contains("style"));
+        // The words people use are understood.
+        let p = with(IqOpts { window: "Hanning".into(), modulation: "16-QAM".into(), ..IqOpts::default() }).validated().unwrap();
+        assert_eq!((p.iq.window.as_str(), p.iq.modulation.as_str()), ("hann", "16qam"));
+        assert_eq!(PlotKind::parse("Spectrogram"), Some(PlotKind::Waterfall));
+        assert_eq!(PlotKind::parse("fft"), Some(PlotKind::Spectrum));
+        assert_eq!(PlotKind::parse("radar"), None);
+    }
+
+    #[test]
+    fn signals_take_free_colours_after_the_traces() {
+        let mut p = iq_plot(PlotKind::Spectrum, vec![Signal { color: 1, ..sig("a", "b") }, sig("c", "d"), sig("e", "")]);
+        p.assign_colors(&|_| None);
+        assert_eq!(p.signals.iter().map(|s| s.color).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_stored_plot_from_before_iq_plots_is_a_time_plot() {
+        let old = json!({ "id": "a", "title": "A", "lanes": [{ "traces": [{ "series": "x" }] }], "span": 5, "follow": true, "linked": false, "markers": [] });
+        let p = &lenient(vec![old])[0];
+        assert_eq!((p.kind, p.signals.len(), p.iq.clone()), (PlotKind::Time, 0, IqOpts::default()));
+        // And what is stored now reads back the same.
+        let rf = iq_plot(PlotKind::Eye, vec![sig("I", "Q")]);
+        let back = lenient(vec![serde_json::to_value(&rf).unwrap()]);
+        assert_eq!(back[0], rf);
     }
 
     #[test]

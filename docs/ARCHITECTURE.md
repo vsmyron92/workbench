@@ -60,7 +60,7 @@ server/            Rust crate `workbench`
   src/git/           SLICE git: CLion-style VCS, line staging, interactive rebase, changelists, shelf, bisect
   src/lsp/           SLICE lsp: language servers → Monaco (process manager, trust gate, URI mapping, editor socket)
   src/debug/         SLICE debug: Debug Adapter Protocol sessions, launch configurations, breakpoints, remote (embedded) targets
-  src/data/          SLICE data: the data viewer: series (analog, digital, events), lane plots, followed capture files, MCP data_* tools
+  src/data/          SLICE data: the data viewer: series (analog, digital, events), lane plots, I/Q plots (constellation, spectrum, waterfall, eye), followed capture files and SDR recordings, MCP data_* tools
   src/skills/        SLICE skills: which skills each agent CLI can load (folders, plugins, settings, the newest session's listing), what they cost, and Workbench's own optional skills (install, update, remove)
   src/avatar/        SLICE avatar: a session's live avatar: records and their files (store), the look validator (look: an SVG subset into a closed, typed tree),
                      pictures of a look for the session (preview: the stored look drawn as a PNG with resvg; draw: in a process of its own, `workbench avatar-draw`;
@@ -402,7 +402,7 @@ Panel ids must be stable so reopening focuses the existing panel. Params must be
 | `lsp.source` | `{projectId, uri, line?, column?, endColumn?, t?}`: a read-only library file a language server pointed to (`lsp-src:` URI) | lsp | `lsp.source:<projectId>:<path>` |
 | `debug.source` | `{projectId, sessionId, path \| sourceReference, name?, line?, column?, t?}`: a frame's source outside the project, or source only the debugger has | debug | `debug.source:<projectId>:<path>` or `debug.source:<projectId>:<sessionId>:ref<n>` |
 | `debug.plot` | `{projectId, plotId}`: Live Watch values drawn together on one chart; the plot is a saved configuration of the project (see "Plot viewer" under Debugger) | debug | `debug.plot:<projectId>:<plotId>` |
-| `data.plot` | `{projectId, plotId}`: lanes of measurement series under one time axis; the plot is a saved layout of the project (see "Data viewer") | data | `data.plot:<projectId>:<plotId>` |
+| `data.plot` | `{projectId, plotId}`: lanes of measurement series under one time axis, or (by the plot's `kind`) a constellation, spectrum, waterfall or eye diagram of I/Q signals; the plot is a saved layout of the project (see "Data viewer") | data | `data.plot:<projectId>:<plotId>` |
 | `skill` | `{projectId, skillId}`: one skill, read-only (`s…`/`b…` found on disk or in Claude Code's listing, `wb:<name>` one of Workbench's own, where it is installed and removed; see "Agent skills") | skills | `skill:<projectId>:<skillId>` |
 
 ### Tool windows
@@ -596,9 +596,9 @@ Added in the third phase and since (the project tools confined with `McpCtx::pro
 | `debug_plots {plot?, seconds?, maxPoints?}` | debug | read-only: the project's plots, or the data behind one (statistics and thinned readings of each series) |
 | `data_append {series, t?, v?, values?, t0?, dt?, rate?, points?, events?, text?, unit?, kind?, group?, clear?, batch?}` | data | `mutating`: puts samples or events into the data viewer's series (created on the way); times in seconds, in order; a series keeps its kind |
 | `data_series {action?: list\|define\|clear\|delete, …}` | data | `mutating`: the series, their settings, clearing and deleting; `clear` needs names or a group |
-| `data_plot {action: create\|update\|open\|delete\|list, title?, series?, lanes?, add?, remove?, markers?, span?, follow?, linked?, open?}` | data | `mutating`: creates and changes plots (lanes by unit and kind when only `series` are given) and opens them in the UI |
-| `data_follow {action?: start\|list\|stop, path, format?, follow?, timeColumn?, timeUnit?, rate?, …}` | data | `mutating`: reads a project file (csv, jsonl, vcd) into series while a capture tool writes it |
-| `data_query {series? \| plot?, from?, to?, last?, maxPoints?, events?}` | data | read-only: statistics and thinned samples of a window |
+| `data_plot {action: create\|update\|open\|delete\|list, title?, kind?, series?, lanes?, add?, remove?, markers?, i?, q?, signals?, centerHz?, sampleRate?, symbolRate?, modulation?, fft?, window?, dbMin?, dbMax?, style?, points?, scale?, span?, follow?, linked?, open?}` | data | `mutating`: creates and changes plots (lanes by unit and kind when only `series` are given; `kind` constellation, spectrum, waterfall or eye with I/Q signals) and opens them in the UI |
+| `data_follow {action?: start\|list\|stop, path, format?, sampleFormat?, follow?, timeColumn?, timeUnit?, rate?, …}` | data | `mutating`: reads a project file (csv, jsonl, vcd, or a binary I/Q recording) into series while a capture tool writes it |
+| `data_query {series? \| plot?, i?, q?, from?, to?, last?, maxPoints?, events?, modulation?, symbolRate?, sampleRate?, centerHz?, fft?}` | data | read-only: statistics and thinned samples of a window; for I/Q signals also power, PAPR, DC, I/Q imbalance, EVM/MER and the spectrum's peak, floor, SNR and occupied bandwidth |
 | `debug_start {config, stopOnEntry?, pid?, waitSeconds?, frame?, registers?}`, `debug_attach {pid, adapter?, language?, program?, …}`, `debug_restart {sessionId?, …}` | debug | `mutating`: start a configuration (its build step and debug server run), attach to a process, rerun a session (a new sessionId); wait (default 60 s, ≤300) for a stop and answer like `debug_state` |
 | `debug_evaluate {expression, context?, frame?, threadId?, sessionId?}` | debug | `mutating`: `watch` (default) or `repl` (debugger commands, echoed into the console as `(agent)`) in a stopped session |
 | `debug_control {action, sessionId?, threadId?, path?, line?, waitSeconds?, frame?, registers?}` | debug | `mutating`: continue, pause, next, stepIn, stepOut, runTo, stop on a live session; waits (≤300 s) for the program to stop and answers like `debug_state` |
@@ -1441,9 +1441,10 @@ neither is tested).
 ## Data viewer (data)
 
 Live measurements next to an agent session: logic analyzer captures, differential probe and scope waveforms,
-power profiles; anything that is a number, a level or a note over time. Agents (and scripts they run, and files
-their capture tools write) put samples into named **series**; saved **plots** draw them as lanes under one time
-axis while the capture runs. User guide: `docs/data-viewer.md`.
+power profiles, an SDR's I/Q samples; anything that is a number, a level or a note over time. Agents (and scripts
+they run, and files their capture tools write) put samples into named **series**; saved **plots** draw them as
+lanes under one time axis, or analyse I/Q signals as a constellation, spectrum, waterfall or eye diagram, while the
+capture runs. User guide: `docs/data-viewer.md`.
 
 **Server** (`server/src/data/`). `series.rs`: one series is time-ordered samples in two `VecDeque<f64>`s (times in
 seconds; relative to the instrument, or Unix seconds when above `WALL_CLOCK_MIN`, reported as `wall`), a rolling
@@ -1459,8 +1460,13 @@ energy for W) and its time-weighted mean; digital edges, frequency, period, duty
 the distinct values of a bus. A series' `offset` is added to every time shown or asked for (it lines instruments
 up without rewriting what was captured).
 
-`plots.rs`: a plot is `{id, title, lanes, span, follow, linked, markers}`; a lane `{title, traces, min, max,
-log, weight}`; a trace `{series, color, hidden, style}`. A plot only names series, so it can be made before the
+`plots.rs`: a plot is `{id, title, kind, lanes, signals, iq, span, follow, linked, markers}`; a lane `{title,
+traces, min, max, log, weight}`; a trace `{series, color, hidden, style}`. `kind` is `time` (lanes; a plot stored
+before kinds existed reads as one) or an I/Q kind, `constellation`, `spectrum`, `waterfall`, `eye`, which has no
+lanes or markers but 1–4 `signals` `{i, q, color, hidden}` (two analog series sampled together, or `i` alone for a
+real signal; a constellation needs `q`, a waterfall takes one; switching between I/Q kinds keeps them) and `iq` options `{fft, window, center, rate,
+symbolRate, modulation, dbMin, dbMax, scale, style, points}` (`validated()` takes the words people use: hanning,
+16-QAM, spectrogram; FFT a power of two 64–16384). A plot only names series, so it can be made before the
 series has a sample. `validated()` bounds everything (40 plots, 32 lanes, 8 traces a lane, 64 traces, one series
 once); `assign_colors` gives analog traces the first free chart colour (`--plot-N`) once, on the way in, and
 leaves digital and events traces at 0 (the viewer draws those in the text colour: their lane names them, so
@@ -1487,12 +1493,33 @@ samples a request, at most 64 series named in one request (once each), and past 
 first; buffers are released on clear and shrink. Changes are announced by a 100 ms ticker (`data.changed` names the series that took samples,
 `data.series` after a definition, clear or delete, `data.plots`, `data.sources`).
 
+`iq.rs`: the I/Q analysis, pure and synchronous (run with `spawn_blocking` after `DataState::iq_inputs` copied the
+window's samples out of the project lock). `extract` pairs I and Q by time (a fast path when they are aligned,
+else a merge within 4 ulp), at most 1,000,000 pairs a window (taken as evenly spread runs, so a long window is
+sampled whole rather than its newest part); the rate is given, the series' `rate`, or the median spacing, and a
+gap over 1.5 periods splits runs. A radix-2 FFT; windows Hann, Hamming, 4-term Blackman-Harris, flat top,
+rectangular; a Welch average (50 % overlap, at most 2,000,000 points of FFT work a request) scaled so a tone of
+amplitude A reads 20·log10(A) dB (a real signal one-sided); the bins reduced to the plot's width keeping each
+column's highest, so a narrow peak survives. A spectrum's peak (parabolic), floor (median bin), channel power,
+SNR, 99 % occupied bandwidth and RBW (the window's noise bandwidth). A constellation is a density grid (shades on a
+log scale of the count, so a cell hit once shows beside one hit a million times) or the newest points as integers
+of range/32767; the range fits the 99.9th percentile. Measurements: power, PAPR, DC offset (dBc), gain imbalance and
+quadrature error; with a modulation, EVM and MER against the ideal points at unit power, the carrier phase by the
+M-th power (within one sector of the constellation's symmetry) and, with a symbol rate, the symbols taken at the
+timing phase with the most energy among 16 (the middle of a flat top). A waterfall is one Welch spectrum per row
+(up to 400 rows, row 0 the oldest), shaded between `dbMin`/`dbMax` or fitted (5th percentile to the highest); an
+eye folds the samples over two symbol periods from that timing and draws each run as a polyline counted once per
+pixel column it passes (so sample instants do not brighten into stripes). Frequencies are offsets from the
+centre; the browser adds `center`. `summary` is what `data_query` returns, with absolute frequencies.
+
 `formats.rs`: incremental line decoders, so a file still being written and a finished one go through the same
 code: CSV and tables (delimiter and header found from the first line; `Name [unit]` / `Name (unit)` headers give
 units; a time column by name or number with `s`/`ms`/`us`/`ns` or an ISO date; no time column: `rate`, else the
 caller stamps arrival; non-numeric cells become events; `digital`, `columns`, `prefix`, `group`), JSON lines
 (`{"t": …, "name": value}` or `{"series", "t", "v"}`; booleans are levels, strings events) and VCD (timescale,
-scopes as dotted names, scalar wires digital, vectors numbers with unknown bits a gap, reals analog).
+scopes as dotted names, scalar wires digital, vectors numbers with unknown bits a gap, reals analog). `IqFormat`
+decodes binary interleaved complex samples (SigMF's `cf32`, `cf64`, `ci32`, `ci16`, `ci8`, `cu8`, little or big
+endian; integers scaled to ±1, `cu8` as `rtl_sdr`'s offset binary), whole samples only.
 
 `sources.rs`: a followed file is a task that polls the file every 150 ms, reads what was appended (whole lines
 only; up to 8 MiB a round), decodes off the async workers (`spawn_blocking`) and appends. A file that does not
@@ -1507,16 +1534,23 @@ are read**, by the rules of every agent file read (`check_readable`: no hidden p
 name, nothing `Sensitive` matches), and **checked again at every look**, not once at the start: the name is
 resolved and its canonical path checked as well as the named one, so a file that becomes a link later (to a
 key, to something outside the project) is refused, only "not found" is waited for, and the canonical path is
-opened with `O_NOFOLLOW`. A decoder takes at most 256 columns or keys and 4096 VCD signals of a file.
+opened with `O_NOFOLLOW`. A decoder takes at most 256 columns or keys and 4096 VCD signals of a file. A binary
+I/Q recording (by extension, `format: iq` with `sampleFormat`, or a `.sigmf-data` file whose `.sigmf-meta` beside
+it, read by the same rules and at most 1 MiB, gives the type, rate and centre frequency) is read 1 MiB a round,
+whole samples only (a part sample waits for the writer), into `{prefix}I` and `{prefix}Q` at `n / rate` seconds;
+the first round empties them and sets their rate. It needs `rate` unless SigMF gives it.
 
 `routes.rs`: REST (`GET data`; `PUT series`, `POST series/clear|delete` (names, a non-empty group, or `all:
-true`: never "everything" by omission); `POST append`, `view`, `stats`, `export`; `GET|POST plots` (an existing
+true`: never "everything" by omission); `POST append`, `view`, `stats`, `export`; `POST iq` (`{kind, signals,
+iq, from, to, width, height}`: the analysis of a window at the size of the plot, checked by the rules of a plot of
+that kind; a series not there yet is `missing`, not an error); `GET|POST plots` (an existing
 `id` is a 409), `PUT|DELETE plots/{id}`; `GET|POST sources`, `POST sources/{id}/stop`, `DELETE sources/{id}`;
 series are named in bodies, never in paths, so a name may hold `/`) and the hook scripts post to, `POST
 /api/hooks/data/{terminalId}/append`: the terminal's own agent token (or the master token), the project the
 terminal's. The hook is outside the device guard, so its body is taken as bytes (16 MiB at most) and parsed only
-after the token is checked. `tools.rs`: `data_append`, `data_series`, `data_plot` (create opens the panel with `ui.open`),
-`data_follow`, `data_query`.
+after the token is checked. `tools.rs`: `data_append`, `data_series`, `data_plot` (create opens the panel with `ui.open`;
+the I/Q kinds and options flat or under `iq`, null resetting one), `data_follow`, `data_query` (with `iq` for an I/Q
+plot or `i`/`q`: `summary` of each signal).
 
 **Web** (`web/src/features/data/`). `store.ts` keeps the series, plots and sources per project current from the
 events and holds nothing large: a plot asks the server for the window it draws (`POST data/view`, one request in
@@ -1528,14 +1562,27 @@ fits the values in view (the samples inside and where the line crosses the edges
 (1.75 px, broken at a failed reading, steps or dots by `style`), digital steps and buses as boxes with their
 value in hex, events as ticks with text, markers as dashed lines through every lane, the cursor with a dot per
 trace, a selected range. `math.ts` is the pure part (SI prefixes of a unit, ticks, lane layout, durations) and
-`PlotPanel.tsx` the panel: toolbar (title, Follow, span, fit, linked, add series, CSV), legend with values under
+`PlotPanel.tsx` the panel (a plot of an I/Q kind is drawn by `IqPlot.tsx`): toolbar (title, Follow, span, fit, linked, add series, PNG, CSV), legend with values under
 the cursor, the canvas (wheel zooms around the pointer, drag pans, Shift+drag measures, double-click or End
 follows, F fits, +/−/arrows/Home), an overview bar and the measurements table (`POST data/stats` for the range:
 only the columns that apply to the kinds shown). A plot's saved layout is the server's; the view (where in time,
 following or not) is the browser's own unless the plot is **linked**, when linked plots of a project share it
-(`useLinked`). `DataToolWindow.tsx` (bottom, order 27): series by group with the newest value, count, span and a
-live dot, plots, followed files; Plot, CSV, Clear, Delete, Follow file…. Commands: Show Data, Open Plot: …. Desktop
-only.
+(`useLinked`; `timeWindow.tsx` holds the window both panels share, so a linked constellation analyses the stretch a
+time plot is zoomed to). `IqPlot.tsx` asks `POST data/iq` at the pane's size (one request in flight, at least
+100 ms apart) and draws with `iqdraw.ts` (no React): constellation (square, ideal points as crosses at the measured
+scale and phase), spectrum (one line per signal, a faint fill under a single one, a peak mark, max hold kept in the
+page), waterfall (newest row at the top, a dB scale beside it), eye (I and Q panes). Shaded images are one hue,
+each signal's `--plot-N`, fading in over the surface and brightening toward `--fg` (lightness moves one way in
+both themes); the spectrum's dB axis holds while what is drawn fits it. Toolbar: kind, style, reference
+modulation, FFT size, window, max hold, symbol rate, PNG; the More menu has centre frequency, sample rate, power
+range, scale. A measurement strip under it, a crosshair readout under the pointer. `iqmath.ts` is the pure part
+(ideal points, pairing `rx I` with `rx Q` by name, colour ramps, `915M`-style numbers). `png.ts` makes a picture
+of any plot: drawn again off screen at twice the size without cursor or selection, under its title, window and
+legend (and an I/Q plot's measurements), in the theme on screen or the light one; saved, or copied where the
+clipboard takes pictures. `DataToolWindow.tsx` (bottom, order 27): series by group with the newest value, count,
+span and a live dot, plots, followed files; Plot, I/Q (a constellation, spectrum, waterfall or eye of the
+selection), CSV, Clear, Delete, Follow file… (asks a recording's rate, and its sample type where the name does not
+say, and opens a spectrum of it). Commands: Show Data, Open Plot: …. Desktop only.
 
 **Verified:** Rust unit tests (series ordering, rolling, digital transitions, thinning keeps a spike and a gap,
 statistics, offsets; plot validation, colours and automatic lanes; every append shape, persistence across a new
@@ -1552,8 +1599,20 @@ parsed 64 MiB before looking at the token, a numeric column with one word in it 
 lost its samples, a note into an analog series that did the same, appends that failed half way, open-ended
 windows that collapsed to three points, digital columns that ended on the wrong level, one out-of-order row
 rejecting a whole chunk, a byte order mark hiding the time column, and unbounded name lists and batches.
-**Not verified:** a real logic analyzer or power profiler (the data is synthetic), captures of tens of millions
-of samples in the browser, Windows (it builds and its tests are portable, but nothing ran there).
+I/Q plots (0.24.0): Rust tests of the FFT against a plain DFT, tone level and frequency, a real signal's one-sided
+spectrum, occupied bandwidth, pairing and chunked extraction, the rate estimate, EVM of clean, noisy and turned
+QPSK, I/Q imbalance and DC, symbol timing, constellation shading and dots, a waterfall of a moving tone, the eye,
+the polyline counted once a column, plot validation and colours, every binary sample type, a recording followed
+while it is written (a sample split across two writes), SigMF metadata and its refusals, `POST data/iq` for every
+kind and its refusals, and the tools end to end (EVM and the peak 1 kHz above a 100 MHz centre read back); web
+tests of pairing, ideal points, ramps, the steady dB axis, max hold, number parsing, layout, readouts and a
+spectrum drawn against a recording canvas; headless Chrome against a scratch instance with 16-QAM (Hann pulses,
+8 samples a symbol, turned 10°, noise, a CW spur and a sweeping tone) streamed live at 250 kS/s: every kind,
+dots and vector, max hold, hover readouts, both themes, and the PNG of every kind (and of a time plot, and on a
+light background) checked as a valid picture.
+**Not verified:** a real logic analyzer, power profiler or SDR (the data is synthetic; SigMF and the binary types
+only from files the tests wrote), captures of tens of millions of samples in the browser, copying a picture to
+the clipboard (headless Chrome has none), Windows (it builds and its tests are portable, but nothing ran there).
 
 ## Agent skills (skills)
 

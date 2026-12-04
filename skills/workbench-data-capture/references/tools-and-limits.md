@@ -69,10 +69,31 @@ The answer lists, per series, `+taken (now N held, newest at T s)`, `[new series
   other linked plots.
 - A plot's title is at most 60 characters. A series is in a plot once; `markers` are events series, at most 8.
 
+**I/Q plots.** `kind`: `time` (the default: lanes) or `constellation`, `spectrum`, `waterfall`, `eye`. An I/Q
+plot has no lanes or markers; it takes `i` and `q` (one signal; `q` left out is a real signal) or `signals`
+(`[{i, q}, ..]`, 1 to 4, each drawn in its own colour; a waterfall takes one), and these options, flat
+in the call (`null` resets one to its default):
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `centerHz` | RF centre frequency, added to every frequency shown and read back | 0 |
+| `sampleRate` | samples per second | the series' `rate`, else the median spacing of their times |
+| `symbolRate` | symbols per second: the eye's period and EVM's symbol instants | none (every sample a symbol) |
+| `modulation` | `bpsk`, `qpsk`, `8psk`, `16qam`, `64qam` (also `16-QAM` and the like) | none |
+| `fft`, `window` | FFT length (power of two, 64 to 16384); `hann`, `hamming`, `blackman`, `flattop`, `rect` | 1024, `hann` |
+| `dbMin`, `dbMax` | the dB range of a spectrum or waterfall | fitted |
+| `style`, `points` | constellation: `density`, `dots` or `vector`; newest samples drawn as dots (at most 20,000) | `density`, 2000 |
+| `scale` | half the width of the I/Q axes (or the eye's value axis) | fitted |
+
+Refused: a constellation of a real signal (no `q`), a waterfall of several signals, `i` and `q` that are one
+series, a signal twice. `update` with only `kind` switches between I/Q kinds and keeps the signals and options
+(a waterfall keeps the first signal); a switch to or from `time` needs the new `series` or `i`/`q`.
+
 ## data_query
 
 Arguments: `series` (names) or `plot`, `from`, `to`, `last`, `maxPoints` (samples returned per series: default
-200, at most 2000, `0` for statistics only), `events` (default 100, at most 500). It reads only.
+200, at most 2000, `0` for statistics only), `events` (default 100, at most 500); for I/Q also `i` and `q`,
+`modulation`, `symbolRate`, `sampleRate`, `centerHz` and `fft` (an I/Q `plot` gives its own). It reads only.
 
 - The window is `from` and `to` in the series' own times, `offset` included; `last` counts back from the
   newest sample of the named series (with `to` it counts back from `to`). For a series that uses the clock,
@@ -93,6 +114,15 @@ Arguments: `series` (names) or `plot`, `from`, `to`, `last`, `maxPoints` (sample
   took). A pulse counts only when both edges are inside the window; the last level lasts until the newest time
   the series has seen.
 - Events `stats`: `count`, `first`, `last`.
+- I/Q: for an I/Q `plot`, or `i` (and `q`), the answer also has `iq`, one entry per signal:
+  `{signal, i, q, unit, samplesInWindow, samplesUsed, sampleRate, samplesPerSymbol, measurements, spectrum}`.
+  `measurements`: `count`, `powerDb` (dBFS when full scale is 1), `rms`, `peak`, `paprDb`, `dcI`, `dcQ`, `dcDb`
+  (against the signal's power), `gainImbalanceDb`, `quadratureDeg`; with a modulation `modulation`, `symbols`,
+  `evmPct`, `evmDb`, `merDb`, `refScale`, `refPhaseDeg` and, with a symbol rate, `symbolPhase`. `spectrum`
+  (when the rate is known): `fft`, `window`, `centerHz`, `binHz`, `rbwHz`, `segments`, `powerDb`, `peakHz`,
+  `peakDb`, `floorDb` (the median bin), `snrDb`, `obwHz`, `obwLowHz`, `obwHighHz` (99 % of the power), all
+  frequencies absolute. A series not there yet gives `missing`. At most 1,000,000 sample pairs of the window
+  are used, taken as evenly spread runs (`samplesUsed`).
 
 ## Limits
 
@@ -106,7 +136,8 @@ Arguments: `series` (names) or `plot`, `from`, `to`, `last`, `maxPoints` (sample
 | Series named in one call (plot, query, clear, delete) | 64, once each |
 | Characters: series name, unit, label, group, event text, plot title | 64, 16, 160, 64, 200, 60; one line each |
 | `offset`; `rate` | at most 1e12 seconds either way; above 0 and at most 1e12 |
-| Followed files | 8 running per project; 256 columns or keys; 4096 VCD signals; a line of at most 1 MB; read in chunks of 8 MiB, polled every 150 ms; a missing file is waited for 60 seconds |
+| Followed files | 8 running per project; 256 columns or keys; 4096 VCD signals; a line of at most 1 MB; read in chunks of 8 MiB (I/Q recordings 1 MiB), polled every 150 ms; a missing file is waited for 60 seconds |
+| I/Q plots | 4 signals (a waterfall takes one); 1,000,000 sample pairs analysed per window; FFT 64 to 16384; 400 waterfall rows; 20,000 dots |
 | Hook body | 16 MiB |
 
 What survives a Workbench restart: series definitions (names, units, groups, offsets) and plots. Samples do

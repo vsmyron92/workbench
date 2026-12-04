@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.24.0 - 2026-12-04
+
+I/Q and RF plots: the data viewer analyses I and Q samples, from an SDR, a radio's baseband or a script, as a
+constellation, a spectrum, a waterfall or an eye diagram, live while they are captured; and every plot saves
+itself as a PNG. See "I/Q and RF plots" in `docs/data-viewer.md`.
+
+- **Constellation.** Q against I for the window in view, shaded by how many samples fall in each place, so
+  a million samples read as clusters rather than a blot; or the newest samples as dots, or joined in time
+  order (vector). With a reference modulation (BPSK, QPSK, 8PSK, 16-QAM, 64-QAM) its ideal points are drawn
+  where the signal's own power and phase put them, and EVM and MER are measured, at the symbol instants when
+  the symbol rate is set.
+- **Spectrum and waterfall.** Power in dB against frequency (an averaged FFT of 64 to 16384 points, five
+  windows), with the RF centre frequency on the axis, max hold, the peak marked; the waterfall shows the
+  spectrum over time, newest at the top, with its dB scale. Narrow peaks survive however wide the span.
+- **Eye diagram.** The signal folded over two symbol periods from the measured symbol timing, I and Q in
+  their own panes, a real signal in one.
+- **Measurements under the plot**, and the same for agents through `data_query`: power, PAPR, DC offset,
+  I/Q gain imbalance and quadrature error, EVM and MER; the spectrum's peak, noise floor, SNR, channel power,
+  99 % occupied bandwidth and resolution bandwidth. Hover for the value under the pointer.
+- **Made like the other plots.** Select an I and a Q series and press **I/Q** in the Data window (`rx I` is
+  paired with `rx Q` by name), or let the agent make one with `data_plot` (`kind`, `i`, `q`, `centerHz`,
+  `symbolRate`, `modulation`…). An I/Q plot follows the newest samples like a time plot, and a linked one
+  analyses the stretch a linked time plot is zoomed to.
+- **SDR recordings are followed while they are written:** GNU Radio's file sink (`.cfile`), `rtl_sdr`
+  (`.cu8`), `hackrf_transfer` (`.cs8`), `.cs16`, other sample types by name, and SigMF (the rate, type and
+  centre frequency from its metadata). They become an `I` and a `Q` series; **Follow file…** asks for the
+  sample rate and opens a spectrum.
+- **Save as PNG** in every plot's bar, time plots too: drawn again at twice the size without the cursor,
+  under the plot's title, its window and its legend. **More** saves it on a light background for documents
+  or copies it (where the browser lets a page copy pictures).
+
 ## 0.23.2 - 2026-12-01
 
 - **Agent terminals scroll smoothly on a phone, and a quick swipe keeps going.** A touch drag in an agent
