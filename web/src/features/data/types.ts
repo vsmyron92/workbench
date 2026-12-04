@@ -47,10 +47,53 @@ export interface Lane {
   weight: number
 }
 
+/** `time`: lanes under a time axis. The others analyse I/Q signals over the window in view. */
+export type PlotKind = 'time' | 'constellation' | 'spectrum' | 'waterfall' | 'eye'
+
+export const IQ_KINDS = ['constellation', 'spectrum', 'waterfall', 'eye'] as const
+export type IqKind = (typeof IQ_KINDS)[number]
+
+/** One signal of an I/Q plot: in-phase and quadrature series sampled together, or one real series (`q` empty). */
+export interface Signal {
+  i: string
+  q: string
+  /** 1–8: the chart colour (`--plot-N`). */
+  color: number
+  hidden?: boolean
+}
+
+export type IqWindow = '' | 'hann' | 'hamming' | 'blackman' | 'flattop' | 'rect'
+export type Modulation = '' | 'bpsk' | 'qpsk' | '8psk' | '16qam' | '64qam'
+export type ConstellationStyle = '' | 'density' | 'dots' | 'vector'
+
+/** How an I/Q plot analyses its window. Empty and null take defaults. */
+export interface IqOpts {
+  /** FFT length, a power of two 64–16384; 0: 1024. */
+  fft: number
+  window: IqWindow
+  /** RF centre frequency (Hz), added to every frequency shown. */
+  center: number
+  /** Samples per second; null: the series' rate, else their times. */
+  rate: number | null
+  symbolRate: number | null
+  modulation: Modulation
+  dbMin: number | null
+  dbMax: number | null
+  /** Half the width of the I/Q (or eye value) axes; null: fitted. */
+  scale: number | null
+  style: ConstellationStyle
+  /** Newest samples the dots and vector styles draw; 0: 2000. */
+  points: number
+}
+
 export interface PlotConfig {
   id: string
   title: string
+  /** Absent in plots stored before there were kinds: a time plot. */
+  kind?: PlotKind
   lanes: Lane[]
+  signals?: Signal[]
+  iq?: IqOpts
   /** Seconds in view while following; 0: everything captured. */
   span: number
   follow: boolean
@@ -61,7 +104,13 @@ export interface PlotConfig {
 export interface SourceInfo {
   id: string
   path: string
-  format: 'csv' | 'jsonl' | 'vcd'
+  format: 'csv' | 'jsonl' | 'vcd' | 'iq'
+  /** I/Q recordings: the SigMF sample type, rate, centre frequency and the two series. */
+  sampleFormat?: string
+  rate?: number
+  centerHz?: number | null
+  i?: string
+  q?: string
   follow: boolean
   state: 'waiting' | 'running' | 'done' | 'stopped' | 'error'
   rows: number
@@ -137,4 +186,95 @@ export interface RangeStats {
 export interface PlotParams {
   projectId: string
   plotId: string
+}
+
+// ---------------------------------------------------------------- I/Q analysis (`POST …/data/iq`)
+
+/** Measurements of a signal over the window (`stats` of a constellation or eye). */
+export interface IqStats {
+  count?: number
+  /** Mean power in the values' unit squared, and in dB (full scale 1.0 is 0 dB). */
+  power?: number
+  powerDb?: number
+  rms?: number
+  peak?: number
+  paprDb?: number
+  dcI?: number
+  dcQ?: number
+  dcDb?: number
+  gainImbalanceDb?: number
+  quadratureDeg?: number
+  modulation?: string
+  symbols?: number
+  evmPct?: number
+  evmDb?: number
+  merDb?: number
+  /** Where the ideal points are in the samples' units: scaled by this, turned by this. */
+  refScale?: number
+  refPhaseDeg?: number
+  symbolPhase?: number
+}
+
+/** What a spectrum measures. Frequencies are offsets from the centre. */
+export interface SpectrumStats {
+  powerDb?: number
+  peakHz?: number
+  peakDb?: number
+  floorDb?: number
+  snrDb?: number
+  obwLowHz?: number
+  obwHighHz?: number
+  obwHz?: number
+}
+
+export interface IqResult {
+  i: string
+  q: string
+  unit: string
+  /** Series not there yet. */
+  missing?: string[]
+  /** Samples in the window, and how many were analysed. */
+  n?: number
+  used?: number
+  rate?: number | null
+  /** Why nothing was drawn (no rate, too few samples, no symbol rate). */
+  note?: string
+  // constellation
+  range?: number
+  grid?: number
+  /** grid × grid shades, row 0 at the top: 0 empty, 1–255 more samples (log). */
+  density?: string
+  outside?: number
+  dotsUnit?: number
+  dotsI?: number[]
+  dotsQ?: number[]
+  stats?: IqStats & SpectrumStats
+  // spectrum and waterfall
+  fft?: number
+  f0?: number
+  df?: number
+  db?: number[]
+  segments?: number
+  rbw?: number
+  binHz?: number
+  rows?: number
+  cols?: number
+  from?: number
+  rowDt?: number
+  lo?: number
+  hi?: number
+  /** rows × cols shades between `lo` and `hi` dB, row 0 the oldest; 0: no samples. */
+  image?: string
+  // eye
+  sps?: number
+  w?: number
+  h?: number
+  symbols?: number
+  eyeI?: string
+  eyeQ?: string
+}
+
+export interface IqResponse {
+  kind: IqKind
+  results: IqResult[]
 }

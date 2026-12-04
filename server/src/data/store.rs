@@ -14,7 +14,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::plots::{self, MAX_PLOTS, PlotConfig};
+use super::iq;
+use super::plots::{self, MAX_PLOTS, PlotConfig, Signal};
 use super::series::{self, Appended, Kind, Meta, Series, check_times, clean_text, valid_name};
 use crate::app::AppState;
 use crate::error::ApiError;
@@ -491,6 +492,40 @@ impl DataState {
                 out.insert(n.clone(), v);
             }
             Value::Object(out)
+        })
+    }
+
+    /// The samples of I/Q signals over `[from, to]`, copied out of the lock for an analysis
+    /// (`iq::extract`: at most `budget` pairs each, in runs of `chunk`).
+    pub fn iq_inputs(&self, state: &AppState, pid: &str, signals: &[Signal], from: f64, to: f64, budget: usize, chunk: usize) -> Vec<iq::Input> {
+        self.with(state, pid, |pd| {
+            signals
+                .iter()
+                .map(|sg| {
+                    // A series that is missing, or holds events (no numbers), gives no samples.
+                    let find = |n: &str| pd.series.iter().find(|s| s.meta.name == n && s.meta.kind != Kind::Events);
+                    let i = find(&sg.i);
+                    let q = if sg.q.is_empty() { None } else { find(&sg.q) };
+                    let mut missing = vec![];
+                    if i.is_none() {
+                        missing.push(sg.i.clone());
+                    }
+                    if !sg.q.is_empty() && q.is_none() {
+                        missing.push(sg.q.clone());
+                    }
+                    let samples = match (i, missing.is_empty()) {
+                        (Some(i), true) => Some(iq::extract(i, q, from, to, budget, chunk)),
+                        _ => None,
+                    };
+                    iq::Input {
+                        signal: sg.clone(),
+                        samples,
+                        series_rate: i.and_then(|s| s.meta.rate),
+                        unit: i.map(|s| s.meta.unit.clone()).unwrap_or_default(),
+                        missing,
+                    }
+                })
+                .collect()
         })
     }
 

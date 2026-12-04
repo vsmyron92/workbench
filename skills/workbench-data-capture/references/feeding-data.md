@@ -82,7 +82,7 @@ saved.
 | `jsonl` | `.jsonl` `.ndjson` `.json` | one JSON object per line |
 | `vcd` | `.vcd` | logic analyzer and simulator waveforms |
 
-Any other extension needs `format` (`csv`, `jsonl` or `vcd`).
+Any other extension needs `format` (`csv`, `jsonl` or `vcd`), or `sampleFormat` for an I/Q recording (below).
 
 **CSV.** The delimiter is the commonest of `,` `;` tab `|` in the first line (else white space; `delimiter`
 overrides, `"tab"` for a tab). Blank lines and lines starting `#` or `//` are skipped. The first line is a
@@ -116,6 +116,18 @@ that is not a JSON object is ignored without an error, so a file holding one JSO
 numbers (a bus), unknown bits (`x`, `z`) a gap, `real` variables analog. Times come from `$timescale` (1 ns
 when it is missing). `columns` picks signals by dotted name. At most 4096 signals.
 
+**I/Q recordings.** Binary interleaved I and Q samples, as SDR tools write them. The sample type comes from
+the extension (`.cfile`, `.cf32`, `.fc32`: float32; `.cf64`; `.cs16`, `.ci16`, `.sc16`; `.cs8`, `.ci8`, `.sc8`;
+`.cu8`, `rtl_sdr`'s unsigned bytes) or `sampleFormat` (`cf32`, `cf64`, `ci32`, `ci16`, `ci8`, `cu8`, with
+`_be` for big-endian), and `rate` (samples per second) is required: the file has no times. A SigMF recording
+(`x.sigmf-data` with `x.sigmf-meta` beside it, read by the same rules) gives the type, rate and centre
+frequency itself. The samples go into `{prefix}I` and `{prefix}Q` (`prefix: "rx "` makes `rx I` and `rx Q`),
+at n/rate seconds from 0, emptied when the file is first read; integer types are scaled to ±1. Only whole
+samples are taken: a writer that stops mid-sample is waited for. `data_follow` with `action: "list"` shows
+`sampleFormat`, `rate`, `centerHz`, `i` and `q`; pass `centerHz` on to `data_plot`. Use the file's own rate
+and keep recordings short enough to hold: a series keeps its newest `maxPoints` (raise it with
+`data_series` `define` before following a long one).
+
 **Refused, or ends the source.**
 
 - A hidden path component (`.cache/`), key-like names (such as `id_rsa*`, `id_ed25519*`, `.pem`, `.key`,
@@ -123,7 +135,9 @@ when it is missing). `columns` picks signals by dotted name. At most 4096 signal
   path outside the project, a link that leads out or to such a file (checked again at every look, so a link
   created later is refused too). Move the capture to a normal folder such as `captures/`; do not make a link
   to get around it.
-- A binary file, a line over 1 MB, a path that is not a file, an unknown extension without `format`.
+- A binary file that is not followed as an I/Q recording, a line over 1 MB, a path that is not a file, an
+  unknown extension without `format`, an I/Q recording without `rate`, a `.sigmf-data` file without its
+  `.sigmf-meta`.
 - The same file twice (409), a ninth running source (stop one first).
 - A file that shrinks, is replaced, or starts differently starts the capture over and clears the series that
   source wrote; a file that disappears while followed is waited for again.

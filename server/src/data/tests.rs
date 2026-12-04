@@ -585,3 +585,206 @@ async fn a_stored_file_that_cannot_be_read_is_kept_aside_not_overwritten() {
     let saved = std::fs::read_to_string(dir.join(format!("{}.json", e.pid))).unwrap();
     assert!(saved.contains("\"x\""), "{saved}");
 }
+
+// ---------------------------------------------------------------- I/Q plots
+
+/// QPSK at `sps` samples per symbol (rectangular pulses), as I and Q values.
+fn qpsk_wave(n: usize, sps: usize) -> (Vec<f64>, Vec<f64>) {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let (mut i, mut q) = (vec![], vec![]);
+    for m in 0..n {
+        let (a, b) = (if (m * 7 + 3) % 5 < 2 { h } else { -h }, if (m * 11 + 1) % 7 < 3 { h } else { -h });
+        for _ in 0..sps {
+            i.push(a);
+            q.push(b);
+        }
+    }
+    (i, q)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn iq_plots_are_analysed_over_rest() {
+    let e = env().await;
+    let (i, q) = qpsk_wave(500, 4);
+    let (s, r) = e.api(Method::POST, "/append", Some(json!({ "batch": [
+        { "series": "I", "values": i, "t0": 0, "rate": 4000 },
+        { "series": "Q", "values": q, "t0": 0, "rate": 4000 },
+    ] }))).await;
+    assert_eq!(s, 200, "{r}");
+
+    let (s, r) = e.api(Method::POST, "/iq", Some(json!({ "kind": "constellation", "signals": [{ "i": "I", "q": "Q" }], "iq": { "modulation": "qpsk", "symbolRate": 1000 }, "width": 128, "height": 128 }))).await;
+    assert_eq!(s, 200, "{r}");
+    let c = &r["results"][0];
+    assert_eq!((c["n"].as_u64(), c["grid"].as_u64(), c["rate"].as_f64()), (Some(2000), Some(128), Some(4000.0)), "{c}");
+    assert!(c["stats"]["evmPct"].as_f64().unwrap() < 1e-6, "{c}");
+    assert!(c["density"].as_str().is_some_and(|d| !d.is_empty()));
+
+    let (s, r) = e.api(Method::POST, "/iq", Some(json!({ "kind": "spectrum", "signals": [{ "i": "I", "q": "Q" }], "iq": { "fft": 256 }, "width": 100 }))).await;
+    assert_eq!(s, 200, "{r}");
+    let sp = &r["results"][0];
+    assert_eq!((sp["fft"].as_u64(), sp["db"].as_array().map(Vec::len)), (Some(256), Some(100)), "the bins are reduced to the width");
+    assert!(sp["stats"]["peakDb"].is_number() && sp["rbw"].as_f64().unwrap() > 0.0);
+
+    let (s, r) = e.api(Method::POST, "/iq", Some(json!({ "kind": "waterfall", "signals": [{ "i": "I", "q": "Q" }], "iq": { "fft": 64 }, "from": 0, "to": 0.5, "width": 64, "height": 40 }))).await;
+    assert_eq!(s, 200, "{r}");
+    let w = &r["results"][0];
+    assert_eq!((w["rows"].as_u64(), w["cols"].as_u64()), (Some(20), Some(64)), "{w}");
+    assert!(w["hi"].as_f64() > w["lo"].as_f64());
+
+    let (s, r) = e.api(Method::POST, "/iq", Some(json!({ "kind": "eye", "signals": [{ "i": "I", "q": "Q" }], "iq": { "symbolRate": 1000 }, "width": 96, "height": 48 }))).await;
+    assert_eq!(s, 200, "{r}");
+    let ey = &r["results"][0];
+    assert_eq!(ey["sps"], 4.0);
+    assert!(ey["eyeI"].is_string() && ey["eyeQ"].is_string());
+
+    // A series that is not there yet is said, not an error: the plot waits for it.
+    let (s, r) = e.api(Method::POST, "/iq", Some(json!({ "kind": "constellation", "signals": [{ "i": "I", "q": "nope" }] }))).await;
+    assert_eq!((s, r["results"][0]["missing"].clone()), (200, json!(["nope"])));
+    // What a plot of that kind could not be is refused.
+    for (body, word) in [
+        (json!({ "kind": "time", "signals": [{ "i": "I" }] }), "view"),
+        (json!({ "kind": "constellation", "signals": [{ "i": "I" }] }), "quadrature"),
+        (json!({ "kind": "spectrum", "signals": [{ "i": "I", "q": "Q" }], "iq": { "fft": 1000 } }), "power of two"),
+        (json!({ "kind": "waterfall", "signals": [{ "i": "I", "q": "Q" }, { "i": "Q" }] }), "one signal"),
+        (json!({ "kind": "sonar", "signals": [{ "i": "I" }] }), "kind"),
+    ] {
+        let (s, r) = e.api(Method::POST, "/iq", Some(body)).await;
+        assert_eq!(s, 400, "{r}");
+        assert!(r.to_string().contains(word), "{word}: {r}");
+    }
+
+    // A plot of the kind, made and saved back as the browser does.
+    let (s, p) = e.api(Method::POST, "/plots", Some(json!({ "title": "RX", "kind": "constellation", "i": "I", "q": "Q", "modulation": "QPSK" }))).await;
+    assert_eq!(s, 200, "{p}");
+    assert_eq!((p["kind"].as_str(), p["signals"][0]["color"].as_u64(), p["iq"]["modulation"].as_str()), (Some("constellation"), Some(1), Some("qpsk")));
+    let mut back = p.clone();
+    back["iq"]["style"] = json!("vector");
+    back["iq"]["points"] = json!(500);
+    let (s, saved) = e.api(Method::PUT, &format!("/plots/{}", p["id"].as_str().unwrap()), Some(back)).await;
+    assert_eq!((s, saved["iq"]["style"].as_str()), (200, Some("vector")), "{saved}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_makes_rf_plots_and_measures_them() {
+    let e = env().await;
+    let mut rx = e.state.events.subscribe();
+    let (i, q) = qpsk_wave(400, 8);
+    e.tool("data_append", json!({ "batch": [
+        { "series": "rx I", "values": i, "t0": 0, "rate": 8000, "group": "radio" },
+        { "series": "rx Q", "values": q, "t0": 0, "rate": 8000, "group": "radio" },
+    ] }))
+    .await
+    .unwrap();
+    let r = json_of(e.tool("data_plot", json!({ "action": "create", "title": "RX constellation", "kind": "constellation", "i": "rx I", "q": "rx Q", "modulation": "qpsk", "symbolRate": 1000 })).await.unwrap());
+    assert_eq!((r["created"]["kind"].as_str(), r["created"]["signals"][0]["q"].as_str()), (Some("constellation"), Some("rx Q")), "{r}");
+    let open = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        if ev.kind == "ui.open" {
+            break ev.data.clone();
+        }
+    };
+    assert_eq!(open["params"]["plotId"], "rx-constellation");
+
+    // The agent reads back what the user sees: EVM at the symbol instants, the spectrum's peak.
+    let q = json_of(e.tool("data_query", json!({ "plot": "RX constellation", "maxPoints": 0 })).await.unwrap());
+    let m = &q["iq"][0];
+    assert_eq!((m["signal"].as_str(), m["sampleRate"].as_f64()), (Some("rx I / rx Q"), Some(8000.0)), "{m}");
+    assert!(m["measurements"]["evmPct"].as_f64().unwrap() < 0.5, "{m}");
+    assert_eq!(m["samplesPerSymbol"], 8.0);
+    assert!(q["series"]["rx I"]["stats"]["count"] == 3200);
+
+    // A tone 1 kHz above a 100 MHz centre.
+    let rate = 8000.0;
+    let ti: Vec<f64> = (0..4096).map(|k| (2.0 * std::f64::consts::PI * 1000.0 * k as f64 / rate).cos()).collect();
+    let tq: Vec<f64> = (0..4096).map(|k| (2.0 * std::f64::consts::PI * 1000.0 * k as f64 / rate).sin()).collect();
+    e.tool("data_append", json!({ "batch": [{ "series": "TI", "values": ti, "t0": 0, "dt": 1.0 / rate }, { "series": "TQ", "values": tq, "t0": 0, "dt": 1.0 / rate }] })).await.unwrap();
+    let r = json_of(e.tool("data_plot", json!({ "action": "create", "title": "Tone", "kind": "spectrum", "series": ["TI", "TQ"], "centerHz": 100e6, "open": false })).await.unwrap());
+    assert_eq!(r["created"]["iq"]["center"], 100e6);
+    let q = json_of(e.tool("data_query", json!({ "plot": "Tone", "maxPoints": 0 })).await.unwrap());
+    let sp = &q["iq"][0]["spectrum"];
+    assert!((sp["peakHz"].as_f64().unwrap() - 100.001e6).abs() < 10.0, "{sp}");
+    assert!(sp["peakDb"].as_f64().unwrap().abs() < 0.1, "{sp}");
+    // Without a plot, by name.
+    let q = json_of(e.tool("data_query", json!({ "i": "TI", "q": "TQ", "maxPoints": 0 })).await.unwrap());
+    assert!((q["iq"][0]["spectrum"]["peakHz"].as_f64().unwrap() - 1000.0).abs() < 10.0);
+
+    // Options change; a null puts one back; the wrong shape is refused with what to give.
+    let r = json_of(e.tool("data_plot", json!({ "action": "update", "plot": "Tone", "fft": 4096, "dbMin": -120, "dbMax": 10 })).await.unwrap());
+    assert_eq!((r["updated"]["iq"]["fft"].as_u64(), r["updated"]["iq"]["dbMin"].as_f64()), (Some(4096), Some(-120.0)));
+    let r = json_of(e.tool("data_plot", json!({ "action": "update", "plot": "Tone", "dbMin": null, "dbMax": null })).await.unwrap());
+    assert!(r["updated"]["iq"]["dbMin"].is_null(), "{r}");
+    let err = e.tool("data_plot", json!({ "action": "update", "plot": "Tone", "lanes": [{ "series": ["TI"] }] })).await.unwrap_err();
+    assert!(err.message.contains("signals"), "{}", err.message);
+    let err = e.tool("data_plot", json!({ "action": "create", "title": "W", "kind": "waterfall" })).await.unwrap_err();
+    assert!(err.message.contains("signal"), "{}", err.message);
+    // Another I/Q kind keeps the signals and options: only `kind` is needed.
+    let r = json_of(e.tool("data_plot", json!({ "action": "update", "plot": "Tone", "kind": "constellation" })).await.unwrap());
+    assert_eq!((r["updated"]["kind"].as_str(), r["updated"]["signals"][0]["q"].as_str()), (Some("constellation"), Some("TQ")), "{r}");
+    assert_eq!(r["updated"]["iq"]["center"], 100e6);
+    // A waterfall keeps the first of several signals.
+    e.tool("data_append", json!({ "batch": [{ "series": "UI", "values": [0.1, 0.2], "t0": 0, "dt": 1.0 / rate }, { "series": "UQ", "values": [0.1, 0.2], "t0": 0, "dt": 1.0 / rate }] })).await.unwrap();
+    let r = json_of(e.tool("data_plot", json!({ "action": "update", "plot": "Tone", "add": ["UI", "UQ"] })).await.unwrap());
+    assert_eq!(r["updated"]["signals"].as_array().map(Vec::len), Some(2), "{r}");
+    let r = json_of(e.tool("data_plot", json!({ "action": "update", "plot": "Tone", "kind": "waterfall" })).await.unwrap());
+    assert_eq!(r["updated"]["signals"], json!([{ "i": "TI", "q": "TQ" }]), "{r}");
+    // A plot changes kind on request: a time plot of the same series.
+    let r = json_of(e.tool("data_plot", json!({ "action": "update", "plot": "Tone", "kind": "time", "series": ["TI", "TQ"] })).await.unwrap());
+    assert_eq!(r["updated"]["lanes"].as_array().map(Vec::len), Some(2), "{r}");
+}
+
+fn cf32(samples: &[(f32, f32)]) -> Vec<u8> {
+    samples.iter().flat_map(|(a, b)| a.to_le_bytes().into_iter().chain(b.to_le_bytes())).collect()
+}
+
+fn append_bytes(path: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write;
+    std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(bytes).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_iq_recording_is_followed_while_the_sdr_writes_it() {
+    let e = env().await;
+    let file = e.root.join("captures/sdr.cfile");
+    // A capture of the same names from before: the recording starts them over.
+    e.tool("data_append", json!({ "series": "rx I", "t": [5, 6], "v": [9, 9] })).await.unwrap();
+    let started = json_of(e.tool("data_follow", json!({ "path": "captures/sdr.cfile", "rate": 1000, "prefix": "rx " })).await.unwrap());
+    assert_eq!((started["format"].as_str(), started["sampleFormat"].as_str(), started["i"].as_str()), (Some("iq"), Some("cf32_le"), Some("rx I")), "{started}");
+    let first: Vec<(f32, f32)> = (0..100).map(|k| (k as f32 / 100.0, -(k as f32) / 100.0)).collect();
+    let mut bytes = cf32(&first);
+    let next = cf32(&[(0.5, 0.25)]);
+    bytes.extend_from_slice(&next[..5]); // the SDR is part way through a sample
+    append_bytes(&file, &bytes);
+    wait_for("the first samples", || count(&e, "rx I") == 100 && count(&e, "rx Q") == 100).await;
+    append_bytes(&file, &next[5..]);
+    append_bytes(&file, &cf32(&[(0.0, 1.0); 49]));
+    wait_for("the rest", || count(&e, "rx I") == 150).await;
+    let info = e.state.data.series_infos(&e.state, &e.pid);
+    let i = info.iter().find(|s| s["name"] == "rx I").unwrap();
+    assert_eq!((i["rate"].as_f64(), i["tStart"].as_f64(), i["tEnd"].as_f64(), i["group"].as_str()), (Some(1000.0), Some(0.0), Some(0.149), Some("captures/sdr.cfile")), "{i}");
+    let q = json_of(e.tool("data_query", json!({ "series": ["rx I", "rx Q"], "from": 0.1, "to": 0.1, "maxPoints": 10 })).await.unwrap());
+    // The sample that was split across two writes is whole: at 0.1 s, (0.5, 0.25).
+    assert_eq!((q["series"]["rx I"]["stats"]["first"].as_f64(), q["series"]["rx Q"]["stats"]["first"].as_f64()), (Some(0.5), Some(0.25)), "{q}");
+    e.state.data.sources.shutdown();
+
+    // No rate, no reading: an I/Q file has no times.
+    std::fs::write(e.root.join("captures/rtl.cu8"), [128u8, 128]).unwrap();
+    let err = e.tool("data_follow", json!({ "path": "captures/rtl.cu8" })).await.unwrap_err();
+    assert!(err.message.contains("rate"), "{}", err.message);
+    // A SigMF recording, named by its metadata: the type, rate and centre come from it.
+    std::fs::write(e.root.join("captures/rec.sigmf-meta"), json!({ "global": { "core:datatype": "ci16_le", "core:sample_rate": 2000 }, "captures": [{ "core:sample_start": 0, "core:frequency": 915e6 }] }).to_string()).unwrap();
+    let data: Vec<u8> = (0..10i16).flat_map(|k| (k * 1000).to_le_bytes().into_iter().chain((-k * 1000).to_le_bytes())).collect();
+    std::fs::write(e.root.join("captures/rec.sigmf-data"), &data).unwrap();
+    let r = json_of(e.tool("data_follow", json!({ "path": "captures/rec.sigmf-meta", "follow": false, "prefix": "s " })).await.unwrap());
+    assert_eq!((r["path"].as_str(), r["sampleFormat"].as_str(), r["rate"].as_f64(), r["centerHz"].as_f64()), (Some("captures/rec.sigmf-data"), Some("ci16_le"), Some(2000.0), Some(915e6)), "{r}");
+    wait_for("the import", || e.state.data.sources.list(&e.pid).iter().any(|s| s["path"] == "captures/rec.sigmf-data" && s["state"] == "done")).await;
+    assert_eq!(count(&e, "s I"), 10);
+    // Without its metadata a SigMF file is not guessed at.
+    std::fs::write(e.root.join("captures/lone.sigmf-data"), &data).unwrap();
+    let err = e.tool("data_follow", json!({ "path": "captures/lone.sigmf-data" })).await.unwrap_err();
+    assert!(err.message.contains("sigmf-meta"), "{}", err.message);
+    // A real (not complex) SigMF type is refused with why.
+    std::fs::write(e.root.join("captures/real.sigmf-meta"), json!({ "global": { "core:datatype": "rf32_le", "core:sample_rate": 1 } }).to_string()).unwrap();
+    std::fs::write(e.root.join("captures/real.sigmf-data"), [0u8; 8]).unwrap();
+    let err = e.tool("data_follow", json!({ "path": "captures/real.sigmf-data" })).await.unwrap_err();
+    assert!(err.message.contains("complex"), "{}", err.message);
+}

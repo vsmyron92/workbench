@@ -365,6 +365,17 @@ impl Series {
         (lo, hi.max(lo))
     }
 
+    /// Stored indices `[lo, hi)` of the samples inside `[from, to]` (display times; infinite ends
+    /// are open). Not for events.
+    pub fn range(&self, from: f64, to: f64) -> (usize, usize) {
+        self.window(from, to)
+    }
+
+    /// Stored sample `k`: its display time and value.
+    pub fn sample(&self, k: usize) -> (f64, f64) {
+        (self.t[k] + self.meta.offset, self.v[k])
+    }
+
     /// What a plot `buckets` pixel columns wide shows of `[from, to]`: the samples when they are
     /// no more than two per column, else each column's lowest and highest in time order (and a
     /// failed reading where one fell). One sample before the window comes along, so a line

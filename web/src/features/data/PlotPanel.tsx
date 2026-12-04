@@ -9,46 +9,25 @@
 //
 // Wheel zooms around the pointer, drag pans, Shift+drag measures a range, double-click follows
 // the newest samples again.
+//
+// A plot of another kind (constellation, spectrum, waterfall, eye) is drawn by `IqPlot`.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { ChartLine, ChevronsRight, Download, Ellipsis, EyeOff, Link2, Link2Off, Maximize2, Pause, Plus, X } from 'lucide-react'
+import { ChartLine, ChevronsRight, Download, Ellipsis, EyeOff, ImageDown, Link2, Link2Off, Maximize2, Pause, Plus, X } from 'lucide-react'
 import { confirmDialog, promptDialog, toastError } from '@/shell/actions'
 import type { PanelProps } from '@/shell/types'
 import { Button, copyText, EmptyState, IconButton, Loading, Select, showMenuAt, type MenuEntry } from '@/ui'
 import { addSeriesTo, exportSeries } from './actions'
 import { dataApi } from './api'
 import { drawPlot, geometryOf, geometryPad, nearestFinite, neededHeight, readTheme, timeAt, xAt, type DrawLane, type DrawModel, type DrawTheme, type Geometry } from './draw'
-import { atOrBefore, formatDuration, formatTimeExact, formatValue, isWall, laneKind, SPANS, spanLabel, zoomRange } from './math'
-import { savePlot, setLinked, useChangeTick, useLinked, useProjectData, type LinkedView } from './store'
+import { IqPlot } from './IqPlot'
+import { atOrBefore, formatDuration, formatTimeExact, formatValue, laneKind, SPANS, spanLabel, zoomRange } from './math'
+import { copyPng, savePng, type PngLegendItem, type PngSpec } from './png'
+import { savePlot, useChangeTick, useProjectData } from './store'
+import { OverviewBar, useThemeRev, useTimeWindow } from './timeWindow'
 import type { Kind, Lane, PlotConfig, PlotParams, RangeStats, SeriesInfo, SeriesView, Trace } from './types'
 
-/** Where in time the plot looks. */
-type View = { follow: true; span: number } | { follow: false; t0: number; t1: number }
-
 const MIN_FETCH_GAP_MS = 60
-const FALLBACK_SPAN = 10
-
-function extentOf(names: string[], infos: Map<string, SeriesInfo>): { oldest: number | null; newest: number | null } {
-  let oldest = Infinity
-  let newest = -Infinity
-  for (const n of names) {
-    const i = infos.get(n)
-    if (!i) continue
-    if (i.tStart !== null) oldest = Math.min(oldest, i.tStart)
-    if (i.tEnd !== null) newest = Math.max(newest, i.tEnd)
-  }
-  return { oldest: Number.isFinite(oldest) ? oldest : null, newest: Number.isFinite(newest) ? newest : null }
-}
-
-/** The window a view shows, given what the series hold. */
-export function rangeOf(v: View, ext: { oldest: number | null; newest: number | null }): [number, number] {
-  if (!v.follow) return [v.t0, v.t1]
-  const end = ext.newest ?? Date.now() / 1000
-  if (v.span > 0) return [end - v.span, end]
-  const start = ext.oldest ?? end - FALLBACK_SPAN
-  const w = Math.max(end - start, 1e-9)
-  return [start, end + w * 0.02]
-}
 
 /** What the legend says of a trace: its value under the cursor, or its newest. */
 function readout(kind: Kind, view: SeriesView | undefined, info: SeriesInfo | undefined, t: number | null): string {
@@ -85,7 +64,15 @@ function integralUnit(unit: string): { label: string; unit: string } {
 
 // ---------------------------------------------------------------- the panel
 
-export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotParams>) {
+/** A plot of the kind it is: lanes under a time axis, or an I/Q plot. */
+export function PlotPanel(props: PanelProps<PlotParams>) {
+  const data = useProjectData(props.params.projectId)
+  const kind = data.plots.find((p) => p.id === props.params.plotId)?.kind
+  if (kind && kind !== 'time') return <IqPlot {...props} />
+  return <TimePlot {...props} />
+}
+
+function TimePlot({ params, setTitle, close, visible }: PanelProps<PlotParams>) {
   const { projectId, plotId } = params
   const data = useProjectData(projectId)
   const plot = data.plots.find((p) => p.id === plotId)
@@ -101,33 +88,9 @@ export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotP
     const shown = plot ? plot.lanes.flatMap((l) => l.traces.filter((t) => !t.hidden).map((t) => t.series)) : []
     return [...new Set([...shown, ...(markerNames ?? [])])]
   }, [plot, markerNames])
-  const ext = useMemo(() => extentOf([...traceNames, ...(markerNames ?? [])], infos), [traceNames, markerNames, infos])
-
-  // The view: this browser's own, or the one linked plots share.
-  const [own, setOwn] = useState<View | null>(null)
-  const linked = useLinked((s) => s.views[projectId] ?? null)
-  const effective: View = useMemo(() => {
-    if (plot?.linked && linked) return linked.kind === 'follow' ? { follow: true, span: linked.span } : { follow: false, t0: linked.t0, t1: linked.t1 }
-    return own ?? { follow: true, span: plot?.span ?? FALLBACK_SPAN }
-  }, [own, linked, plot?.linked, plot?.span])
-  // A plot that does not follow starts where its data is, once there is some, and stays there.
-  useEffect(() => {
-    if (own === null && plot && !plot.follow && ext.oldest !== null && ext.newest !== null) {
-      const w = Math.max(ext.newest - ext.oldest, 1e-6)
-      setOwn({ follow: false, t0: ext.oldest - w * 0.02, t1: ext.newest + w * 0.02 })
-    }
-  }, [own, plot, ext.oldest, ext.newest])
-  const [t0, t1] = useMemo(() => rangeOf(effective, ext), [effective, ext])
-  // A clock when the series in view say so (the server decides: `SeriesInfo.wall`), else by the times themselves.
-  const wall = traceNames.some((n) => infos.get(n)?.wall) || isWall(t1)
-
-  const commit = useCallback(
-    (v: View) => {
-      setOwn(v)
-      if (plot?.linked) setLinked(projectId, v.follow ? { kind: 'follow', span: v.span } : ({ kind: 'fixed', t0: v.t0, t1: v.t1 } satisfies LinkedView))
-    },
-    [plot?.linked, projectId],
-  )
+  const extentNames = useMemo(() => [...traceNames, ...(markerNames ?? [])], [traceNames, markerNames])
+  const tw = useTimeWindow(projectId, plot, extentNames, infos)
+  const { ext, effective, t0, t1, wall, commit, fixedWindow } = tw
 
   // The chart region: its size, and the theme tokens it sees.
   const [region, setRegion] = useState<HTMLDivElement | null>(null)
@@ -143,12 +106,7 @@ export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotP
 
   // The tokens are read when drawing, not once: a panel's DOM may be built before it is attached
   // (a tab opened in the background), when custom properties resolve to nothing. A theme change redraws.
-  const [themeRev, setThemeRev] = useState(0)
-  useEffect(() => {
-    const mo = new MutationObserver(() => setThemeRev((n) => n + 1))
-    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] })
-    return () => mo.disconnect()
-  }, [])
+  const themeRev = useThemeRev()
 
   // The window of every shown series, from the server. One request in flight; the newest wish wins.
   const [views, setViews] = useState<Record<string, SeriesView>>({})
@@ -244,8 +202,6 @@ export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotP
   geomRef.current = geom
   const rangeRef = useRef<[number, number]>([t0, t1])
   rangeRef.current = [t0, t1]
-  const effectiveRef = useRef(effective)
-  effectiveRef.current = effective
 
   const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -285,22 +241,6 @@ export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotP
     if (!c || !g) return null
     const r = c.getBoundingClientRect()
     return timeAt(g, rangeRef.current[0], rangeRef.current[1], clientX - r.left)
-  }
-
-  const fixedWindow = (a: number, b: number): View => {
-    // Never narrower than what a double can tell apart at these times: a few tens of microseconds on a
-    // clock (Unix seconds), a nanosecond on an instrument's own time.
-    const width = Math.max(b - a, 1e-9, Math.abs(b) * 5e-14)
-    const lo = ext.oldest ?? a
-    const hi = ext.newest ?? b
-    // Not so far out that the data is out of sight.
-    const span = Math.max(hi - lo, 1e-6)
-    const cap = Math.max(span * 50, 1)
-    const w = Math.min(width, cap)
-    let s = a
-    if (s + w < lo - w) s = lo - w
-    if (s > hi + w) s = hi + w
-    return { follow: false, t0: s, t1: s + w }
   }
 
   const onPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -374,19 +314,13 @@ export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotP
     }
     c.addEventListener('wheel', onWheel, { passive: false })
     return () => c.removeEventListener('wheel', onWheel)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canvas, commit, ext.oldest, ext.newest])
+  }, [canvas, commit, fixedWindow])
 
   const follow = useCallback(() => {
     setSelection(null)
-    commit({ follow: true, span: plot?.span ?? FALLBACK_SPAN })
-  }, [commit, plot?.span])
-
-  const fit = useCallback(() => {
-    if (ext.oldest === null || ext.newest === null) return
-    const w = Math.max(ext.newest - ext.oldest, 1e-6)
-    commit({ follow: false, t0: ext.oldest - w * 0.02, t1: ext.newest + w * 0.02 })
-  }, [commit, ext.oldest, ext.newest])
+    tw.follow()
+  }, [tw])
+  const fit = tw.fit
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLCanvasElement>) => {
     const [a, b] = rangeRef.current
@@ -440,12 +374,7 @@ export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotP
     [plot, projectId],
   )
 
-  const setSpan = (span: number) => {
-    update((p) => ({ ...p, span }))
-    if (effective.follow) commit({ follow: true, span })
-    else if (span > 0) commit(fixedWindow(t1 - span, t1))
-    else fit()
-  }
+  const setSpan = tw.setSpan
 
   const addMenu = (el: HTMLElement) => {
     if (!plot) return
@@ -493,10 +422,41 @@ export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotP
     showMenuAt(el, items)
   }
 
+  // The plot as a picture: drawn again at twice the size, no cursor or selection, under a heading and the legend.
+  const pngSpec = (): PngSpec | null => {
+    if (!plot || !model) return null
+    const legend: PngLegendItem[] = plot.lanes.flatMap((l) =>
+      l.traces
+        .filter((t) => !t.hidden)
+        .map((t) => {
+          const info = infos.get(t.series)
+          const kind: Kind = info?.kind ?? 'analog'
+          return { label: `${t.series}${info?.unit ? ` [${info.unit}]` : ''}`, color: kind === 'analog' ? t.color : 0, mark: kind === 'analog' ? ('line' as const) : kind === 'digital' ? ('step' as const) : ('tick' as const) }
+        }),
+    )
+    for (const m of plot.markers ?? []) legend.push({ label: `${m} (markers)`, color: 0, mark: 'tick' })
+    const subtitle = effective.follow ? `The last ${formatDuration(t1 - t0)}${wall ? `, to ${formatTimeExact(t1, true)}` : ''}` : `${formatTimeExact(t0, wall)} to ${formatTimeExact(t1, wall)} (${formatDuration(t1 - t0)})`
+    return {
+      title: plot.title,
+      subtitle,
+      legend,
+      width: model.width,
+      height: model.height,
+      draw: (ctx, theme, dpr) => void drawPlot(ctx, { ...model, theme, dpr, cursorT: null, selection: null }),
+    }
+  }
+  const exportPng = (background: 'theme' | 'light', copy = false) => {
+    const spec = pngSpec()
+    if (!spec || !region) return
+    void (copy ? copyPng(spec, { background }, region) : savePng(spec, { background }, region))
+  }
+
   const moreMenu = (el: HTMLElement) => {
     if (!plot) return
     showMenuAt(el, [
       { label: 'Rename plot…', run: () => void promptDialog({ title: 'Plot title', initial: plot.title }).then((v) => v && update((p) => ({ ...p, title: v.trim() }))) },
+      { label: 'Save as PNG on a light background', icon: ImageDown, run: () => exportPng('light') },
+      { label: 'Copy as picture', run: () => exportPng('theme', true) },
       { label: 'Save visible range as CSV', run: () => void exportSeries(projectId, traceNames, t0, t1, plot.title) },
       { label: 'Save all as CSV', run: () => void exportSeries(projectId, traceNames, undefined, undefined, plot.title) },
       'separator',
@@ -578,6 +538,7 @@ export function PlotPanel({ params, setTitle, close, visible }: PanelProps<PlotP
         />
         <span className="grow" />
         <IconButton size="small" icon={Plus} label="Add a series to this plot" onClick={(e) => addMenu(e.currentTarget)} />
+        <IconButton size="small" icon={ImageDown} label="Save as PNG" onClick={() => exportPng('theme')} disabled={!model} />
         <IconButton size="small" icon={Download} label="Save as CSV" onClick={() => void exportSeries(projectId, traceNames, t0, t1, plot.title)} disabled={!traceNames.length} />
         <IconButton size="small" icon={Ellipsis} label="More" onClick={(e) => moreMenu(e.currentTarget)} />
       </div>
@@ -700,49 +661,6 @@ function CursorTip({ t, x, wall, width }: { t: number; x: number; wall: boolean;
   return (
     <div className="wb-data-tip" style={right ? { right: Math.max(4, width - x + 8) } : { left: x + 8 }}>
       {label}
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------- overview
-
-function OverviewBar({ ext, t0, t1, following, onMove, onFollow }: { ext: { oldest: number | null; newest: number | null }; t0: number; t1: number; following: boolean; onMove: (t0: number) => void; onFollow: () => void }) {
-  const ref = useRef<HTMLDivElement>(null)
-  if (ext.oldest === null || ext.newest === null || ext.newest <= ext.oldest) return <div className="wb-data-scroll off" aria-hidden />
-  const lo = Math.min(ext.oldest, t0)
-  const hi = Math.max(ext.newest, t1)
-  const total = hi - lo
-  const size = Math.min(1, Math.max(0.03, (t1 - t0) / total))
-  const start = Math.min(1 - size, Math.max(0, (t0 - lo) / total))
-  const at = (clientX: number) => {
-    const r = ref.current!.getBoundingClientRect()
-    return lo + ((clientX - r.left) / r.width) * total
-  }
-  return (
-    <div className="wb-data-scroll">
-      <div
-        ref={ref}
-        className="bar"
-        role="scrollbar"
-        aria-orientation="horizontal"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(start * 100)}
-        aria-label="Position in the capture"
-        onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId)
-          const centre = at(e.clientX)
-          onMove(centre - (t1 - t0) / 2)
-        }}
-        onPointerMove={(e) => {
-          if (e.buttons & 1) onMove(at(e.clientX) - (t1 - t0) / 2)
-        }}
-      >
-        <div className="thumb" style={{ left: `${start * 100}%`, width: `${size * 100}%` }} />
-      </div>
-      <Button size="small" variant="ghost" className={following ? 'live on' : 'live'} onClick={onFollow} title="Follow the newest samples (End)">
-        Live
-      </Button>
     </div>
   )
 }

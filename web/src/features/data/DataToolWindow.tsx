@@ -1,19 +1,31 @@
 // The Data tool window (bottom): what the project's agents and scripts have captured: series,
 // the plots made of them, and the files being followed. Select series and press Plot to look at
-// them together; an agent makes plots itself and they open next to its session.
+// them together, or I/Q for a constellation, spectrum, waterfall or eye of I and Q series; an agent
+// makes plots itself and they open next to its session.
 
 import { useEffect, useMemo, useState } from 'react'
-import { Activity, ChartLine, Download, FileInput, Plus, Square, Tag, Trash2, Waves, X } from 'lucide-react'
+import { Activity, AudioWaveform, ChartLine, ChartScatter, ChevronDown, Download, Eye, FileInput, Plus, Radio, Rows3, Square, Tag, Trash2, Waves, X, type LucideIcon } from 'lucide-react'
 import { confirmDialog, promptDialog, toastError } from '@/shell/actions'
-import { Button, EmptyState, ErrorBox, IconButton, Loading, Section, showMenu, StatusDot, type MenuEntry } from '@/ui'
-import { exportSeries, newPlotFrom, openPlot } from './actions'
+import { Button, EmptyState, ErrorBox, IconButton, Loading, Section, showMenu, showMenuAt, StatusDot, type MenuEntry } from '@/ui'
+import { exportSeries, newIqPlot, newPlotFrom, openPlot } from './actions'
 import { dataApi } from './api'
+import { formatRate, isIqRecording, KIND_LABEL, parseSi, signalLabel } from './iqmath'
 import { formatDuration, formatValue } from './math'
 import { useProjectData } from './store'
-import type { Kind, PlotConfig, SeriesInfo, SourceInfo } from './types'
+import { IQ_KINDS, type IqKind, type Kind, type PlotConfig, type PlotKind, type SeriesInfo, type SourceInfo } from './types'
 
 const KIND_ICON = { analog: Activity, digital: Waves, events: Tag }
 const KIND_TITLE: Record<Kind, string> = { analog: 'Analog: numbers over time', digital: 'Digital: levels over time', events: 'Events: text at a time' }
+const PLOT_ICON: Record<PlotKind, LucideIcon> = { time: ChartLine, constellation: ChartScatter, spectrum: AudioWaveform, waterfall: Rows3, eye: Eye }
+
+/** What the list says of a plot: its lanes, or its kind and signals. */
+function plotSummary(p: PlotConfig): string {
+  if (p.kind && p.kind !== 'time') return `${KIND_LABEL[p.kind].toLowerCase()} · ${(p.signals ?? []).map(signalLabel).join(', ')}`
+  return `${p.lanes.length} lane${p.lanes.length === 1 ? '' : 's'} · ${p.lanes.reduce((n, l) => n + l.traces.length, 0)} series`
+}
+
+/** The I/Q plots that can be made of series. */
+const IQ_MENU = (run: (k: IqKind) => void): MenuEntry[] => IQ_KINDS.map((k) => ({ label: KIND_LABEL[k], icon: PLOT_ICON[k], run: () => run(k) }))
 
 /** 1234 → "1.2k", 2_500_000 → "2.5M". */
 export function compact(n: number): string {
@@ -89,6 +101,7 @@ export function DataToolWindow({ projectId }: { projectId: string | null }) {
     const target = selected.has(s.name) ? names : [s.name]
     const items: MenuEntry[] = [
       { label: target.length > 1 ? `Plot ${target.length} series` : 'Plot', icon: ChartLine, run: () => void newPlotFrom(projectId, target) },
+      ...IQ_MENU((k) => void newIqPlot(projectId, k, target)).map((m) => (m === 'separator' ? m : { ...m, label: `${m.label} of ${target.length > 1 ? 'these' : 'it'}` })),
       ...data.plots.slice(0, 12).map<MenuEntry>((p) => ({ label: `Add to “${p.title}”`, run: () => void addTo(p, target) })),
       'separator',
       { label: 'Save as CSV…', icon: Download, run: () => void exportSeries(projectId, target, undefined, undefined, target[0]) },
@@ -119,13 +132,38 @@ export function DataToolWindow({ projectId }: { projectId: string | null }) {
   const followFile = async () => {
     const path = await promptDialog({
       title: 'Follow a file',
-      label: 'A CSV, JSON lines or VCD file inside the project, written by a capture tool (read live while it grows)',
+      label: 'A CSV, JSON lines or VCD file inside the project, written by a capture tool (read live while it grows), or an SDR’s I/Q recording (.cfile, .cs16, .cu8, SigMF)',
       placeholder: 'captures/power.csv',
       confirmLabel: 'Follow',
     })
     if (!path?.trim()) return
+    const body: Parameters<typeof dataApi.follow>[1] = { path: path.trim() }
+    // An I/Q recording has no times: its rate (and, where the name does not say, its sample type) is asked for.
+    const iq = isIqRecording(body.path)
+    if (iq && !iq.sigmf) {
+      if (!iq.knownType) {
+        const t = await promptDialog({ title: 'Sample format', label: 'How a sample is stored: cf32 (GNU Radio), ci16 (cs16), ci8 (cs8, HackRF), cu8 (rtl_sdr); add _be for big-endian', initial: 'cf32', confirmLabel: 'Next' })
+        if (!t?.trim()) return
+        body.format = 'iq'
+        body.sampleFormat = t.trim()
+      }
+      const r = await promptDialog({ title: 'Sample rate', label: 'Samples per second the recording was made at (for example 2.4M)', placeholder: '2.4M', confirmLabel: 'Follow' })
+      if (!r?.trim()) return
+      const rate = parseSi(r)
+      if (!rate || rate <= 0) {
+        toastError(new Error(`${r.trim()} is not a sample rate: for example 2.4M or 2400000`))
+        return
+      }
+      body.rate = rate
+    }
     try {
-      await dataApi.follow(projectId, { path: path.trim() })
+      const src = await dataApi.follow(projectId, body)
+      // An I/Q recording opens as a spectrum of its two series.
+      if (src.format === 'iq' && src.i && src.q && !data.plots.some((p) => p.signals?.some((s) => s.i === src.i && s.q === src.q))) {
+        const center = src.centerHz ?? 0
+        const plot = await dataApi.createPlot(projectId, { title: `Spectrum: ${src.path.split('/').pop()}`, kind: 'spectrum', signals: [{ i: src.i, q: src.q }], span: 1, ...(center ? { center } : {}) })
+        openPlot(projectId, plot)
+      }
     } catch (e) {
       toastError(e)
     }
@@ -137,6 +175,16 @@ export function DataToolWindow({ projectId }: { projectId: string | null }) {
       <div className="wb-data-toolbar">
         <Button size="small" icon={ChartLine} disabled={!names.length} onClick={plotSelected} title="Draw the selected series together in a new plot">
           Plot{names.length > 1 ? ` ${names.length}` : ''}
+        </Button>
+        <Button
+          size="small"
+          icon={Radio}
+          disabled={!names.length}
+          onClick={(e) => showMenuAt(e.currentTarget, IQ_MENU((k) => void newIqPlot(projectId, k, names)))}
+          title="A constellation, spectrum, waterfall or eye diagram of the selected I and Q series (paired by name: rx I with rx Q), or of one real series"
+        >
+          I/Q
+          <ChevronDown size={12} aria-hidden />
         </Button>
         <IconButton size="small" icon={Download} label="Save the selected series as CSV" disabled={!names.length} onClick={() => void exportSeries(projectId, names, undefined, undefined, names[0])} />
         <IconButton size="small" icon={Square} label="Clear the samples of the selected series" disabled={!names.length} onClick={() => clear(names)} />
@@ -188,14 +236,14 @@ export function DataToolWindow({ projectId }: { projectId: string | null }) {
             </Section>
 
             <Section title="Plots" count={data.plots.length}>
-              {data.plots.map((p) => (
+              {data.plots.map((p) => {
+                const Icon = PLOT_ICON[p.kind ?? 'time']
+                return (
                 <div key={p.id} className="wb-list-row wb-data-row" onClick={() => openPlot(projectId, p)} title={`Open ${p.title}`}>
-                  <ChartLine size={13} className="kind" aria-hidden />
+                  <Icon size={13} className="kind" aria-hidden />
                   <span className="name">{p.title}</span>
                   <span className="grow" />
-                  <span className="count">
-                    {p.lanes.length} lane{p.lanes.length === 1 ? '' : 's'} · {p.lanes.reduce((n, l) => n + l.traces.length, 0)} series
-                  </span>
+                  <span className="count">{plotSummary(p)}</span>
                   <IconButton
                     size="small"
                     icon={X}
@@ -206,8 +254,9 @@ export function DataToolWindow({ projectId }: { projectId: string | null }) {
                     }}
                   />
                 </div>
-              ))}
-              {!data.plots.length && <div className="wb-data-note">No plots yet. Select series and press Plot.</div>}
+                )
+              })}
+              {!data.plots.length && <div className="wb-data-note">No plots yet. Select series and press Plot (or I/Q).</div>}
             </Section>
 
             <Section
@@ -218,7 +267,7 @@ export function DataToolWindow({ projectId }: { projectId: string | null }) {
               {data.sources.map((s) => (
                 <SourceRow key={s.id} s={s} projectId={projectId} />
               ))}
-              {!data.sources.length && <div className="wb-data-note">A capture tool’s CSV, JSON lines or VCD file is read as it is written.</div>}
+              {!data.sources.length && <div className="wb-data-note">A capture tool’s CSV, JSON lines or VCD file, or an SDR’s I/Q recording, is read as it is written.</div>}
             </Section>
           </>
         )}
@@ -230,9 +279,11 @@ export function DataToolWindow({ projectId }: { projectId: string | null }) {
 function SourceRow({ s, projectId }: { s: SourceInfo; projectId: string }) {
   const running = s.state === 'running' || s.state === 'waiting'
   const tone = s.state === 'error' ? 'danger' : s.state === 'running' ? 'success' : s.state === 'waiting' ? 'warning' : 'muted'
-  const text = s.state === 'error' ? s.error : s.state === 'waiting' ? 'waiting for the file' : `${compact(s.rows)} rows${s.skipped ? ` · ${s.skipped} skipped` : ''}${s.state === 'done' ? ' · imported' : ''}${s.state === 'stopped' ? ' · stopped' : ''}`
+  const rows = s.format === 'iq' ? `${compact(s.rows)} samples` : `${compact(s.rows)} rows`
+  const text = s.state === 'error' ? s.error : s.state === 'waiting' ? 'waiting for the file' : `${rows}${s.skipped ? ` · ${s.skipped} skipped` : ''}${s.state === 'done' ? ' · imported' : ''}${s.state === 'stopped' ? ' · stopped' : ''}`
+  const what = s.format === 'iq' ? `I/Q ${s.sampleFormat ?? ''} at ${formatRate(s.rate, 'S/s')}${s.centerHz ? `, centre ${formatValue(s.centerHz, 'Hz', 6)}` : ''}` : s.format
   return (
-    <div className="wb-list-row wb-data-row" title={`${s.path}\n${s.series.length} series · ${s.format}`}>
+    <div className="wb-list-row wb-data-row" title={`${s.path}\n${s.series.length} series · ${what}`}>
       <StatusDot tone={tone} pulse={s.state === 'running'} />
       <span className="name">{s.path}</span>
       <span className="grow" />

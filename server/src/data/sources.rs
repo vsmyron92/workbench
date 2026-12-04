@@ -7,6 +7,8 @@
 //! * A file that shrinks or is replaced starts the capture over: the series the source wrote
 //!   are cleared, since time begins again.
 //! * Rows whose time goes backwards are skipped and counted, never fatal.
+//! * A binary I/Q recording (`cf32`, `cs16`, `cu8`, SigMF…) becomes two series, `I` and `Q` (after
+//!   the prefix), at `n / rate` seconds: they start empty, since the file's time starts at zero.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
-use super::formats::{self, Decoded, Format, Options};
+use super::formats::{self, Decoded, Format, IqFormat, Options};
 use super::series::{Kind, MAX_GROUP, MAX_NAME};
 use super::store::{AppendReq, Body, ClearTarget, DefineOpts};
 use crate::app::AppState;
@@ -33,6 +35,10 @@ const POLL: Duration = Duration::from_millis(150);
 /// How long a file that does not exist yet is waited for.
 const APPEAR_TIMEOUT: Duration = Duration::from_secs(60);
 const CHUNK: usize = 8 * 1024 * 1024;
+/// What one look takes of a binary I/Q file (half a million samples of `cu8`): the next look follows at once.
+const IQ_CHUNK: usize = 1024 * 1024;
+/// The largest `.sigmf-meta` read.
+const MAX_META: u64 = 1024 * 1024;
 const MAX_LINE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,17 +66,27 @@ pub struct Source {
     pub follow: bool,
     /// The list heading its series get (default: the file's name).
     group: Option<String>,
+    /// An I/Q recording: its sample rate and the centre frequency its metadata gives.
+    iq: Option<IqInfo>,
     status: Mutex<Status>,
     cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+struct IqInfo {
+    rate: f64,
+    center: Option<f64>,
+    i: String,
+    q: String,
 }
 
 impl Source {
     fn view(&self) -> Value {
         let s = self.status.lock().clone();
-        json!({
+        let mut v = json!({
             "id": self.id,
             "path": self.path,
-            "format": match self.format { Format::Csv => "csv", Format::Jsonl => "jsonl", Format::Vcd => "vcd" },
+            "format": match self.format { Format::Csv => "csv", Format::Jsonl => "jsonl", Format::Vcd => "vcd", Format::Iq(_) => "iq" },
             "follow": self.follow,
             "state": s.state,
             "rows": s.rows,
@@ -81,7 +97,15 @@ impl Source {
             "series": s.series,
             "startedAt": s.started_at,
             "updatedAt": s.updated_at,
-        })
+        });
+        if let (Format::Iq(f), Some(iq)) = (self.format, &self.iq) {
+            v["sampleFormat"] = json!(f.name());
+            v["rate"] = json!(iq.rate);
+            v["centerHz"] = json!(iq.center);
+            v["i"] = json!(iq.i);
+            v["q"] = json!(iq.q);
+        }
+        v
     }
 
     fn running(&self) -> bool {
@@ -142,6 +166,8 @@ impl Sources {
 pub struct StartReq {
     pub path: String,
     pub format: Option<String>,
+    /// An I/Q file's sample type (`cf32`, `cs16`, `cu8`…), when `format` is `iq` or the extension says nothing.
+    pub sample_format: Option<String>,
     pub follow: bool,
     pub options: Options,
 }
@@ -173,6 +199,7 @@ impl StartReq {
         Ok(StartReq {
             path: path.to_string(),
             format: s("format"),
+            sample_format: s("sampleFormat").or_else(|| s("datatype")),
             follow: a.get("follow").and_then(Value::as_bool).unwrap_or(true),
             options: Options {
                 time,
@@ -230,11 +257,63 @@ fn resolve(root: &std::path::Path, raw: &str, sensitive: &crate::files::Sensitiv
     Ok((canon, rel))
 }
 
-pub fn start(state: &AppState, pid: &str, req: StartReq) -> Result<Value, ApiError> {
+/// What a SigMF recording's metadata says: the sample type, the rate, the centre frequency.
+fn sigmf_meta(root: &std::path::Path, data_rel: &str, sensitive: &crate::files::Sensitive) -> Result<(IqFormat, Option<f64>, Option<f64>), ApiError> {
+    let meta_rel = format!("{}.sigmf-meta", data_rel.strip_suffix(".sigmf-data").unwrap_or(data_rel));
+    // Read by the rules every file this source reads is.
+    let (meta_abs, _) = resolve(root, &meta_rel, sensitive)?;
+    let m = std::fs::metadata(&meta_abs).map_err(|_| ApiError::bad_request(format!("{meta_rel} is missing: a SigMF recording needs its metadata, or pass sampleFormat and rate")))?;
+    if !m.is_file() || m.len() > MAX_META {
+        return Err(ApiError::bad_request(format!("{meta_rel} is not a SigMF metadata file")));
+    }
+    let v: Value = serde_json::from_slice(&std::fs::read(&meta_abs).map_err(|e| ApiError::bad_request(format!("{meta_rel}: {e}")))?).map_err(|e| ApiError::bad_request(format!("{meta_rel} is not JSON: {e}")))?;
+    let g = &v["global"];
+    let dt = g["core:datatype"].as_str().unwrap_or("");
+    let fmt = IqFormat::parse(dt).ok_or_else(|| {
+        ApiError::bad_request(format!("{meta_rel}: datatype {dt:?} is not a complex sample type this reads (cf32, cf64, ci32, ci16, ci8, cu8; real recordings are not I/Q)"))
+    })?;
+    let rate = g["core:sample_rate"].as_f64().filter(|r| r.is_finite() && *r > 0.0);
+    let center = v["captures"].as_array().and_then(|c| c.first()).and_then(|c| c["core:frequency"].as_f64()).filter(|f| f.is_finite());
+    Ok((fmt, rate, center))
+}
+
+pub fn start(state: &AppState, pid: &str, mut req: StartReq) -> Result<Value, ApiError> {
     let project = state.projects.require(pid)?;
     let sensitive = crate::files::Sensitive::new(&project.config.project.sensitive);
+    // A SigMF recording is named by either of its two files; the samples are in the data one.
+    if let Some(stem) = req.path.trim().strip_suffix(".sigmf-meta") {
+        req.path = format!("{stem}.sigmf-data");
+    }
     let (abs, rel) = resolve(&project.root, &req.path, &sensitive)?;
-    let format = Format::parse(req.format.as_deref(), &rel).ok_or_else(|| ApiError::bad_request(format!("{rel}: the format is csv, jsonl or vcd; pass `format` (the extension does not say)")))?;
+    let mut center = None;
+    let format = if rel.ends_with(".sigmf-data") && req.sample_format.is_none() && !req.format.as_deref().is_some_and(|f| matches!(f, "csv" | "jsonl" | "vcd")) {
+        let (fmt, rate, c) = sigmf_meta(&project.root, &rel, &sensitive)?;
+        if req.options.rate.is_none() {
+            req.options.rate = rate;
+        }
+        center = c;
+        Format::Iq(fmt)
+    } else {
+        let named = match (req.format.as_deref().map(str::trim), req.sample_format.as_deref()) {
+            (Some("iq" | "sigmf") | None, Some(sf)) => Some(Format::Iq(IqFormat::parse(sf).ok_or_else(|| ApiError::bad_request(format!("sampleFormat: cf32, cf64, ci32, ci16, ci8 or cu8, not {sf:?}")))?)),
+            _ => None,
+        };
+        match named {
+            Some(f) => f,
+            None => Format::parse(req.format.as_deref(), &rel).ok_or_else(|| {
+                ApiError::bad_request(format!("{rel}: the format is csv, jsonl, vcd or an I/Q sample type (cf32, cs16, cu8…); pass `format` (the extension does not say)"))
+            })?,
+        }
+    };
+    let iq = match format {
+        Format::Iq(_) => {
+            let rate = req.options.rate.ok_or_else(|| ApiError::bad_request(format!("{rel}: an I/Q file has no times; pass `rate` (samples per second)")))?;
+            let prefix = req.options.prefix.as_str();
+            let name = |n: &str| super::series::valid_name(&with_suffix(prefix, n));
+            Some(IqInfo { rate, center, i: name("I")?, q: name("Q")? })
+        }
+        _ => None,
+    };
     if let Ok(m) = std::fs::metadata(&abs) {
         if !m.is_file() {
             return Err(ApiError::bad_request(format!("{rel} is not a file")));
@@ -248,6 +327,7 @@ pub fn start(state: &AppState, pid: &str, req: StartReq) -> Result<Value, ApiErr
         format,
         follow: req.follow,
         group: Some(req.options.group.trim().to_string()).filter(|g| !g.is_empty()),
+        iq,
         status: Mutex::new(Status { state: "waiting", rows: 0, samples: 0, skipped: 0, bytes: 0, error: None, series: vec![], started_at: crate::util::now_ms(), updated_at: crate::util::now_ms() }),
         cancel: CancellationToken::new(),
     });
@@ -375,6 +455,8 @@ async fn run(state: AppState, pid: String, src: Arc<Source>, first_path: PathBuf
     let waited = std::time::Instant::now();
     let mut seen_file = false;
     let mut rows_before_restart = 0u64;
+    // Samples of an I/Q file read so far: the next one is at `iq_count / rate`.
+    let mut iq_count = 0u64;
 
     loop {
         if src.cancel.is_cancelled() {
@@ -429,6 +511,7 @@ async fn run(state: AppState, pid: String, src: Arc<Source>, first_path: PathBuf
             }
             last_t.clear();
             rows_before_restart = 0;
+            iq_count = 0;
             let mut s = src.status.lock();
             s.rows = 0;
             s.samples = 0;
@@ -457,7 +540,7 @@ async fn run(state: AppState, pid: String, src: Arc<Source>, first_path: PathBuf
                 set_state(&src, "error", Some("cannot read the file".into()));
                 return;
             }
-            let want = ((len - offset) as usize).min(CHUNK);
+            let want = ((len - offset) as usize).min(if matches!(src.format, Format::Iq(_)) { IQ_CHUNK } else { CHUNK });
             let mut buf = vec![0u8; want];
             let n = match file.read(&mut buf).await {
                 Ok(n) => n,
@@ -467,8 +550,39 @@ async fn run(state: AppState, pid: String, src: Arc<Source>, first_path: PathBuf
                 }
             };
             buf.truncate(n);
+            if let (Format::Iq(fmt), Some(iq)) = (src.format, &src.iq) {
+                offset += n as u64;
+                carry.extend_from_slice(&buf);
+                // Whole samples only; a part sample waits for the writer to finish it.
+                let upto = carry.len() - carry.len() % fmt.frame();
+                let bytes: Vec<u8> = carry.drain(..upto).collect();
+                let (taken, note) = iq_flush(&state, &pid, &src, fmt, iq, &bytes, &mut iq_count);
+                {
+                    let mut s = src.status.lock();
+                    s.rows = iq_count;
+                    s.samples += taken;
+                    s.bytes = offset;
+                    s.updated_at = crate::util::now_ms();
+                    if let Some(e) = note {
+                        s.error = Some(e);
+                    }
+                }
+                if last_announce.elapsed() > Duration::from_secs(1) {
+                    last_announce = std::time::Instant::now();
+                    announce(&state, &pid);
+                }
+                if !src.follow && offset >= len {
+                    set_state(&src, "done", None);
+                    return;
+                }
+                if len > offset {
+                    continue;
+                }
+                tokio::select! { _ = src.cancel.cancelled() => {}, _ = tokio::time::sleep(POLL) => {} }
+                continue;
+            }
             if offset == 0 && buf.iter().take(4096).any(|b| *b == 0) {
-                set_state(&src, "error", Some("this is a binary file; csv, jsonl and vcd are text".into()));
+                set_state(&src, "error", Some("this is a binary file; csv, jsonl and vcd are text (an I/Q recording takes `sampleFormat`: cf32, cs16, cu8…)".into()));
                 return;
             }
             offset += n as u64;
@@ -655,6 +769,30 @@ fn flush(state: &AppState, pid: &str, src: &Source, d: Decoded, last_t: &mut Has
         }
     }
     (taken, skipped, note)
+}
+
+/// Put decoded I/Q samples into the source's two series. The first ones empty them (the file's time
+/// starts at zero) and say the rate. Returns the samples taken (I and Q pairs) and a note when refused.
+fn iq_flush(state: &AppState, pid: &str, src: &Source, fmt: IqFormat, iq: &IqInfo, bytes: &[u8], count: &mut u64) -> (u64, Option<String>) {
+    let (mut i, mut q) = (Vec::with_capacity(bytes.len() / fmt.frame()), Vec::with_capacity(bytes.len() / fmt.frame()));
+    fmt.decode(bytes, &mut i, &mut q);
+    if i.is_empty() {
+        return (0, None);
+    }
+    let first = *count == 0;
+    // Each time from the sample's number, so it never runs backwards between reads.
+    let t: Vec<f64> = (0..i.len() as u64).map(|k| (*count + k) as f64 / iq.rate).collect();
+    let n = i.len() as u64;
+    let group = src.options_group();
+    for (name, v) in [(&iq.i, i), (&iq.q, q)] {
+        let define = if first { DefineOpts { kind: Some(Kind::Analog), rate: Some(iq.rate), group: Some(group.clone()), ..DefineOpts::default() } } else { DefineOpts::default() };
+        if let Err(e) = state.data.append(state, pid, AppendReq { name: name.clone(), define, clear: first, body: Body::Samples { t: t.clone(), v } }) {
+            return (0, Some(e.message));
+        }
+        note_series(src, name);
+    }
+    *count += n;
+    (n, None)
 }
 
 fn note_series(src: &Source, name: &str) {

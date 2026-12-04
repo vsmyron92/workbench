@@ -12,8 +12,9 @@
 
 use serde_json::{Value, json};
 
-use super::plots::PlotConfig;
-use super::routes::{append_all, plot_from_spec};
+use super::iq;
+use super::plots::{IqOpts, PlotConfig, PlotKind, Signal};
+use super::routes::{append_all, iq_spec, plot_from_spec};
 use super::sources::{self, StartReq};
 use super::store::{ClearTarget, DefineOpts, clean_names};
 use crate::app::AppState;
@@ -199,7 +200,18 @@ fn plot_tool() -> McpTool {
          before its series have samples: make it when you start the capture, so the user sees it fill. `update` \
          changes any of that on an existing `plot` (id or title) and also takes `add: [names]` and `remove: \
          [names]`. A new plot opens in the user's Workbench window (`open: false` to not). Up to 8 analog traces get \
-         the chart colours; digital lanes are unlimited (32 lanes).",
+         the chart colours; digital lanes are unlimited (32 lanes). \
+         **I/Q and RF plots**: `kind` `constellation` (Q against I: where the samples or symbols fall, shaded by \
+         density), `spectrum` (power in dB against frequency: an averaged FFT of the window), `waterfall` (the \
+         spectrum over time) or `eye` (the signal folded over two symbol periods). They analyse the window in view \
+         (`span` seconds of the newest samples while following) of a signal: `i` and `q` (two analog series sampled \
+         together: append them in one batch with the same times, or follow an I/Q file), or `i` alone for a real \
+         signal (spectrum, waterfall, eye of a probe waveform); `signals: [{i, q}]` overlays up to 4. Options: \
+         `centerHz` (the RF centre frequency, added to the frequency axis), `sampleRate` (default: the series' \
+         rate, else their times), `fft` (64 to 16384, default 1024), `window` (hann, hamming, blackman, flattop, \
+         rect), `dbMin`/`dbMax`, `symbolRate` (needed by the eye; with `modulation` (bpsk, qpsk, 8psk, 16qam, \
+         64qam) the constellation draws the ideal points and data_query measures EVM at the symbol instants), \
+         `style` (density, dots, vector) with `points`, `scale` (half the axis width). null resets an option.",
         json!({ "type": "object", "properties": {
             "projectId": { "type": "string", "description": PROJECT_ID },
             "action": { "type": "string", "enum": ["create", "update", "open", "delete", "list"] },
@@ -219,7 +231,22 @@ fn plot_tool() -> McpTool {
             "span": { "type": "number", "description": "Seconds in view while following (0: everything)." },
             "follow": { "type": "boolean" },
             "linked": { "type": "boolean", "description": "Pan and zoom together with the project's other linked plots (default true)." },
-            "open": { "type": "boolean", "description": "Open it in the UI (default true for create)." }
+            "open": { "type": "boolean", "description": "Open it in the UI (default true for create)." },
+            "kind": { "type": "string", "enum": ["time", "constellation", "spectrum", "waterfall", "eye"], "description": "Default time (lanes). The others analyse I/Q signals." },
+            "i": { "type": "string", "description": "I/Q plots: the in-phase series (or a real signal's series)." },
+            "q": { "type": "string", "description": "I/Q plots: the quadrature series." },
+            "signals": { "type": "array", "items": { "type": "object", "properties": { "i": { "type": "string" }, "q": { "type": "string" } }, "required": ["i"] }, "description": "I/Q plots: several signals overlaid (at most 4; a waterfall takes one)." },
+            "centerHz": { "description": "RF centre frequency in Hz, added to frequencies shown." },
+            "sampleRate": { "description": "Samples per second (default: the series' rate, else their times)." },
+            "symbolRate": { "description": "Symbols per second: the eye's period, EVM's symbol instants." },
+            "modulation": { "description": "Ideal constellation drawn and measured against: bpsk, qpsk, 8psk, 16qam, 64qam; empty or null: none." },
+            "fft": { "description": "FFT length, a power of two 64–16384 (default 1024)." },
+            "window": { "description": "FFT window: hann (default), hamming, blackman, flattop, rect." },
+            "dbMin": { "description": "Lowest dB shown (a number; null: fitted)." },
+            "dbMax": { "description": "Highest dB shown (a number; null: fitted)." },
+            "style": { "type": "string", "enum": ["density", "dots", "vector"], "description": "Constellation: density of every sample (default), or the newest `points` as dots or joined." },
+            "points": { "description": "Dots/vector: newest samples drawn (default 2000, at most 20000)." },
+            "scale": { "description": "Half the width of the I/Q (or eye value) axes; default fitted." }
         }, "required": ["action"] }),
         true,
         |state, ctx, args| async move {
@@ -288,16 +315,23 @@ fn follow_tool() -> McpTool {
          dates work); with none, give `rate` (samples per second) or rows are stamped as they arrive. Text cells \
          become events. Columns are analog; `digital: [names]` or `kind` says otherwise. A file that shrinks or is \
          replaced starts the capture over. `follow: false` imports to the end and stops. `action`: `start` \
-         (default), `list`, `stop` (by `id`). Series are named after the columns (`prefix` goes before).",
+         (default), `list`, `stop` (by `id`). Series are named after the columns (`prefix` goes before). \
+         **Binary I/Q recordings** (an SDR's samples: GNU Radio file sink `.cfile`/`.cf32`, `rtl_sdr` `.cu8`, \
+         `hackrf_transfer` `.cs8`, `.cs16`, or SigMF `.sigmf-data` beside its `.sigmf-meta`): give `sampleFormat` \
+         (cf32, cf64, ci32, ci16, ci8, cu8; `_be` for big-endian) when the extension does not say it, and `rate` \
+         (samples per second; SigMF metadata gives both, and the centre frequency). They become two series, `I` and \
+         `Q` after `prefix`, emptied when the source starts (the file's time starts at 0), with integer samples \
+         scaled to ±1; then make a constellation, spectrum or waterfall plot of them with data_plot.",
         json!({ "type": "object", "properties": {
             "projectId": { "type": "string", "description": PROJECT_ID },
             "action": { "type": "string", "enum": ["start", "list", "stop"] },
             "path": { "type": "string", "description": "The file, relative to the project (it may not exist yet: it is waited for, up to a minute)." },
-            "format": { "type": "string", "enum": ["auto", "csv", "jsonl", "vcd"], "description": "Default: from the extension." },
+            "format": { "type": "string", "enum": ["auto", "csv", "jsonl", "vcd", "iq"], "description": "Default: from the extension. iq: a binary I/Q recording (with sampleFormat)." },
+            "sampleFormat": { "type": "string", "description": "I/Q recordings: cf32 (default for .cfile), cf64, ci32, ci16 (cs16), ci8 (cs8), cu8 (rtl_sdr); _le or _be." },
             "follow": { "type": "boolean", "description": "Keep reading what is appended (default true); false: import and stop." },
             "timeColumn": { "type": "string", "description": "The time column: its header name, or its 1-based number." },
             "timeUnit": { "type": "string", "enum": ["s", "ms", "us", "ns"], "description": "What the time column counts in (default: its header's unit, else seconds)." },
-            "rate": { "type": "number", "description": "Samples per second, for a file with no time column." },
+            "rate": { "type": "number", "description": "Samples per second, for a file with no time column (an I/Q recording always needs it, unless SigMF metadata says it)." },
             "kind": { "type": "string", "enum": ["analog", "digital", "events"], "description": "Of every numeric column." },
             "digital": { "type": "array", "items": { "type": "string" }, "description": "Columns that are logic levels." },
             "unit": { "type": "string", "description": "Unit of columns whose header gives none." },
@@ -341,7 +375,13 @@ fn query_tool() -> McpTool {
          count) and the samples, thinned to about `maxPoints` so a spike survives. Name the series with `series`, \
          or give `plot` for the series of a plot. The window is `from`/`to` (seconds, as the series' times; \
          default: everything held) or `last` (seconds before the newest sample of the series). Use it to check \
-         what a capture shows: the sleep current, the width of a pulse, whether a rail dipped. Read-only.",
+         what a capture shows: the sleep current, the width of a pulse, whether a rail dipped. \
+         For I/Q signals (a constellation, spectrum, waterfall or eye `plot`, or `i` and `q` series) it also \
+         returns `iq`: power and PAPR (dB of the values' unit, full scale 0 dB), DC offset, I/Q gain imbalance and \
+         quadrature error; with `modulation` EVM and MER against the ideal constellation (taken at the symbol \
+         instants when `symbolRate` is known, else every sample is a symbol; no carrier tracking: a frequency \
+         offset spins the points into rings and EVM says so); and the spectrum's peak frequency and power, noise \
+         floor, SNR, channel power and 99 % occupied bandwidth (frequencies include `centerHz`). Read-only.",
         json!({ "type": "object", "properties": {
             "projectId": { "type": "string", "description": PROJECT_ID },
             "series": { "type": "array", "items": { "type": "string" } },
@@ -350,16 +390,39 @@ fn query_tool() -> McpTool {
             "to": { "type": "number" },
             "last": { "type": "number", "description": "Seconds back from the newest sample." },
             "maxPoints": { "type": "integer", "description": "Samples per series (default 200, at most 2000; 0: statistics only)." },
-            "events": { "type": "integer", "description": "Events per series: the newest of the window (default 100, at most 500)." }
+            "events": { "type": "integer", "description": "Events per series: the newest of the window (default 100, at most 500)." },
+            "i": { "type": "string", "description": "I/Q measurements of this in-phase series (with `q`)." },
+            "q": { "type": "string", "description": "The quadrature series beside `i`." },
+            "modulation": { "type": "string", "enum": ["bpsk", "qpsk", "8psk", "16qam", "64qam"], "description": "Measure EVM and MER against this constellation (default: the plot's)." },
+            "symbolRate": { "type": "number" },
+            "sampleRate": { "type": "number" },
+            "centerHz": { "type": "number" },
+            "fft": { "type": "integer" }
         } }),
         false,
         |state, ctx, args| async move {
             let pid = project(&state, &ctx, &args)?;
             let mut list = names(&args, "series")?;
+            let mut iq_signals: Vec<Signal> = vec![];
+            let mut iq_opts = IqOpts::default();
             if let Some(p) = args.get("plot").and_then(Value::as_str) {
                 let plot = state.data.plot(&state, &pid, p).ok_or_else(|| ApiError::not_found(format!("no plot {p} in project {pid}")))?;
                 list.extend(plot.series_names().into_iter().map(str::to_string));
+                if plot.kind != PlotKind::Time {
+                    iq_signals = plot.signals.iter().filter(|s| !s.hidden).cloned().collect();
+                    iq_opts = plot.iq.clone();
+                }
             }
+            if let Some(i) = args.get("i").and_then(Value::as_str) {
+                let q = args.get("q").and_then(Value::as_str).unwrap_or("").to_string();
+                list.push(i.to_string());
+                if !q.is_empty() {
+                    list.push(q.clone());
+                }
+                iq_signals.push(Signal { i: i.to_string(), q, ..Signal::default() });
+            }
+            iq_spec(&args, &mut iq_opts)?;
+            let iq_opts = iq_opts.validated()?;
             let list = clean_names(list)?;
             if list.is_empty() {
                 return Err(ApiError::bad_request("series or plot: what to read (data_series list shows what exists)"));
@@ -405,7 +468,15 @@ fn query_tool() -> McpTool {
                 }
                 out.insert(n.clone(), o);
             }
-            Ok(ToolOutput::Json(json!({ "projectId": pid, "window": { "from": from, "to": to }, "series": out })))
+            let mut result = json!({ "projectId": pid, "window": { "from": from, "to": to }, "series": out });
+            if !iq_signals.is_empty() {
+                let inputs = state.data.iq_inputs(&state, &pid, &iq_signals, a, b, iq::MAX_PAIRS, 65_536);
+                let summaries = tokio::task::spawn_blocking(move || inputs.into_iter().map(|inp| iq::summary(inp, &iq_opts)).collect::<Vec<_>>())
+                    .await
+                    .map_err(|_| ApiError::internal("the analysis failed"))?;
+                result["iq"] = json!(summaries);
+            }
+            Ok(ToolOutput::Json(result))
         },
     )
 }

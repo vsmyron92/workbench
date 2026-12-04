@@ -4,22 +4,113 @@
 //! are complete, so a file that is still being written is followed, and one that is finished is
 //! imported by the same code.
 //!
+//! I/Q recordings are binary, interleaved I and Q samples with nothing else in the file (GNU Radio's
+//! file sink, `rtl_sdr`, `hackrf_transfer`, SigMF data): [`IqFormat`] says how a sample is stored,
+//! and whole samples are decoded as they arrive.
+//!
 //! A decoder produces named samples with an optional time; what has none is stamped by the
 //! caller (arrival time, or `index / rate`).
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::series::{Kind, MAX_NAME, MAX_UNIT, valid_name};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Csv,
     Jsonl,
     Vcd,
+    /// Binary complex samples.
+    Iq(IqFormat),
+}
+
+/// How a binary I/Q file stores one complex sample (SigMF's names): interleaved I then Q, floats as
+/// they are, integers scaled to ±1 (full scale).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IqFormat {
+    Cf32Le,
+    Cf32Be,
+    Cf64Le,
+    Cf64Be,
+    Ci32Le,
+    Ci32Be,
+    Ci16Le,
+    Ci16Be,
+    Ci8,
+    Cu8,
+}
+
+impl IqFormat {
+    /// From a SigMF datatype (`cf32_le`) or the names tools use (`fc32`, `cs16`, `cu8`, `complex64`).
+    pub fn parse(name: &str) -> Option<IqFormat> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "cf32" | "cf32_le" | "fc32" | "complex64" | "complex" | "cfile" | "float32" | "iq" => IqFormat::Cf32Le,
+            "cf32_be" => IqFormat::Cf32Be,
+            "cf64" | "cf64_le" | "fc64" | "complex128" => IqFormat::Cf64Le,
+            "cf64_be" => IqFormat::Cf64Be,
+            "ci32" | "ci32_le" | "cs32" | "sc32" => IqFormat::Ci32Le,
+            "ci32_be" => IqFormat::Ci32Be,
+            "ci16" | "ci16_le" | "cs16" | "sc16" | "int16" => IqFormat::Ci16Le,
+            "ci16_be" => IqFormat::Ci16Be,
+            "ci8" | "cs8" | "sc8" | "int8" | "ci8_le" | "ci8_be" => IqFormat::Ci8,
+            "cu8" | "cu8_le" | "cu8_be" | "uint8" | "rtlsdr" => IqFormat::Cu8,
+            _ => return None,
+        })
+    }
+
+    /// The SigMF datatype.
+    pub fn name(self) -> &'static str {
+        match self {
+            IqFormat::Cf32Le => "cf32_le",
+            IqFormat::Cf32Be => "cf32_be",
+            IqFormat::Cf64Le => "cf64_le",
+            IqFormat::Cf64Be => "cf64_be",
+            IqFormat::Ci32Le => "ci32_le",
+            IqFormat::Ci32Be => "ci32_be",
+            IqFormat::Ci16Le => "ci16_le",
+            IqFormat::Ci16Be => "ci16_be",
+            IqFormat::Ci8 => "ci8",
+            IqFormat::Cu8 => "cu8",
+        }
+    }
+
+    /// Bytes of one complex sample.
+    pub fn frame(self) -> usize {
+        match self {
+            IqFormat::Cf64Le | IqFormat::Cf64Be => 16,
+            IqFormat::Cf32Le | IqFormat::Cf32Be | IqFormat::Ci32Le | IqFormat::Ci32Be => 8,
+            IqFormat::Ci16Le | IqFormat::Ci16Be => 4,
+            IqFormat::Ci8 | IqFormat::Cu8 => 2,
+        }
+    }
+
+    /// Decode whole samples of `bytes` (a trailing part sample is left out) onto `i` and `q`.
+    pub fn decode(self, bytes: &[u8], i: &mut Vec<f64>, q: &mut Vec<f64>) {
+        let half = self.frame() / 2;
+        let value = |b: &[u8]| -> f64 {
+            match self {
+                IqFormat::Cf32Le => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                IqFormat::Cf32Be => f32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                IqFormat::Cf64Le => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                IqFormat::Cf64Be => f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                IqFormat::Ci32Le => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 / 2_147_483_648.0,
+                IqFormat::Ci32Be => i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64 / 2_147_483_648.0,
+                IqFormat::Ci16Le => i16::from_le_bytes([b[0], b[1]]) as f64 / 32_768.0,
+                IqFormat::Ci16Be => i16::from_be_bytes([b[0], b[1]]) as f64 / 32_768.0,
+                IqFormat::Ci8 => b[0] as i8 as f64 / 128.0,
+                // rtl_sdr's offset binary: 127.5 is zero.
+                IqFormat::Cu8 => (b[0] as f64 - 127.5) / 127.5,
+            }
+        };
+        for f in bytes.chunks_exact(self.frame()) {
+            let (a, b) = (value(&f[..half]), value(&f[half..]));
+            // A float that is not a number (or infinite) is a failed reading, as everywhere.
+            i.push(if a.is_finite() { a } else { f64::NAN });
+            q.push(if b.is_finite() { b } else { f64::NAN });
+        }
+    }
 }
 
 impl Format {
@@ -31,13 +122,18 @@ impl Format {
             Some("jsonl" | "json" | "ndjson" | "jsonlines") => return Some(Format::Jsonl),
             Some("vcd") => return Some(Format::Vcd),
             Some("auto") | None => {}
-            Some(_) => return None,
+            Some(other) => return IqFormat::parse(other).map(Format::Iq),
         }
         let ext = path.rsplit('.').next().map(str::to_ascii_lowercase)?;
         match ext.as_str() {
             "csv" | "tsv" | "dat" | "txt" | "log" => Some(Format::Csv),
             "jsonl" | "ndjson" | "json" => Some(Format::Jsonl),
             "vcd" => Some(Format::Vcd),
+            "cfile" | "fc32" | "cf32" => Some(Format::Iq(IqFormat::Cf32Le)),
+            "fc64" | "cf64" => Some(Format::Iq(IqFormat::Cf64Le)),
+            "cs16" | "ci16" | "sc16" => Some(Format::Iq(IqFormat::Ci16Le)),
+            "cs8" | "ci8" | "sc8" => Some(Format::Iq(IqFormat::Ci8)),
+            "cu8" => Some(Format::Iq(IqFormat::Cu8)),
             _ => None,
         }
     }
@@ -115,9 +211,10 @@ pub trait Decoder: Send {
     fn rows(&self) -> u64;
 }
 
+/// The line decoder of a text format (an I/Q file is decoded by [`IqFormat::decode`]: it has no lines).
 pub fn decoder(format: Format, opts: Options) -> Box<dyn Decoder> {
     match format {
-        Format::Csv => Box::new(Csv::new(opts)),
+        Format::Csv | Format::Iq(_) => Box::new(Csv::new(opts)),
         Format::Jsonl => Box::new(Jsonl::new(opts)),
         Format::Vcd => Box::new(Vcd::new(opts)),
     }
@@ -630,6 +727,40 @@ mod tests {
         assert_eq!(Format::parse(Some("ndjson"), "x"), Some(Format::Jsonl));
         assert_eq!(Format::parse(None, "x.bin"), None);
         assert_eq!(Format::parse(Some("excel"), "x.csv"), None);
+        assert_eq!(Format::parse(None, "rf/capture.cfile"), Some(Format::Iq(IqFormat::Cf32Le)));
+        assert_eq!(Format::parse(None, "rtl.cu8"), Some(Format::Iq(IqFormat::Cu8)));
+        assert_eq!(Format::parse(Some("cs16"), "x.bin"), Some(Format::Iq(IqFormat::Ci16Le)));
+        assert_eq!(Format::parse(Some("cf32_be"), "x.raw"), Some(Format::Iq(IqFormat::Cf32Be)));
+    }
+
+    #[test]
+    fn binary_iq_samples_decode_to_full_scale() {
+        let (mut i, mut q) = (vec![], vec![]);
+        let mut b = vec![];
+        for x in [0.5f32, -0.25, 1.0, 0.0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.push(7); // part of a sample still being written: left for the next read
+        IqFormat::Cf32Le.decode(&b, &mut i, &mut q);
+        assert_eq!((i.clone(), q.clone()), (vec![0.5, 1.0], vec![-0.25, 0.0]));
+        let (mut i, mut q) = (vec![], vec![]);
+        IqFormat::Cu8.decode(&[255, 0, 128, 127], &mut i, &mut q);
+        assert_eq!(i, vec![1.0, (128.0 - 127.5) / 127.5]);
+        assert_eq!(q, vec![-1.0, (127.0 - 127.5) / 127.5]);
+        let (mut i, mut q) = (vec![], vec![]);
+        IqFormat::Ci16Le.decode(&[0x00, 0x80, 0xff, 0x7f], &mut i, &mut q);
+        assert_eq!((i[0], (q[0] - 32767.0 / 32768.0).abs() < 1e-12), (-1.0, true));
+        let (mut i, mut q) = (vec![], vec![]);
+        IqFormat::Ci8.decode(&[0x80, 0x40], &mut i, &mut q);
+        assert_eq!((i[0], q[0]), (-1.0, 0.5));
+        let (mut i, mut q) = (vec![], vec![]);
+        let mut b = f32::NAN.to_be_bytes().to_vec();
+        b.extend_from_slice(&2.0f32.to_be_bytes());
+        IqFormat::Cf32Be.decode(&b, &mut i, &mut q);
+        assert!(i[0].is_nan() && q[0] == 2.0);
+        for f in [IqFormat::Cf64Le, IqFormat::Ci32Be, IqFormat::Cu8] {
+            assert_eq!(IqFormat::parse(f.name()), Some(f));
+        }
     }
 
     #[test]

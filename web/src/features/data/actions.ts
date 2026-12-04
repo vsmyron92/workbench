@@ -3,7 +3,8 @@
 
 import { openPanel, toast, toastError } from '@/shell/actions'
 import { dataApi } from './api'
-import type { Lane, PlotConfig, SeriesInfo } from './types'
+import { KIND_LABEL, pairIq, signalLabel } from './iqmath'
+import type { IqKind, Lane, PlotConfig, SeriesInfo, Signal } from './types'
 
 export const plotPanelId = (projectId: string, plotId: string) => `data.plot:${projectId}:${plotId}`
 
@@ -19,6 +20,31 @@ export async function newPlotFrom(projectId: string, series: string[], title?: s
   }
   try {
     const plot = await dataApi.createPlot(projectId, { title: title ?? (series.length === 1 ? series[0] : 'Plot'), series })
+    openPlot(projectId, plot)
+    return plot
+  } catch (e) {
+    toastError(e)
+    return null
+  }
+}
+
+/**
+ * A new I/Q plot of `kind`, opened. The series are paired into signals by their names (`rx I` with
+ * `rx Q`); a series with no partner is a real signal (not for a constellation).
+ */
+export async function newIqPlot(projectId: string, kind: IqKind, series: string[] | Pick<Signal, 'i' | 'q'>[], title?: string): Promise<PlotConfig | null> {
+  const signals = typeof series[0] === 'string' ? pairIq(series as string[]) : (series as Pick<Signal, 'i' | 'q'>[])
+  if (!signals.length) {
+    toast('info', 'Select the I and Q series first', { timeout: 2500 })
+    return null
+  }
+  if (kind === 'constellation' && signals.some((s) => !s.q)) {
+    toast('info', 'A constellation needs I and Q: select both series (named …I and …Q, or in that order)', { timeout: 4000 })
+    return null
+  }
+  const chosen = kind === 'waterfall' ? signals.slice(0, 1) : signals.slice(0, 4)
+  try {
+    const plot = await dataApi.createPlot(projectId, { title: title ?? `${KIND_LABEL[kind]}: ${signalLabel(chosen[0])}`, kind, signals: chosen })
     openPlot(projectId, plot)
     return plot
   } catch (e) {
@@ -71,7 +97,11 @@ export function addSeriesTo(plot: PlotConfig, info: Pick<SeriesInfo, 'name' | 'k
 }
 
 export function downloadText(text: string, filename: string, mime = 'text/csv') {
-  const url = URL.createObjectURL(new Blob([text], { type: `${mime};charset=utf-8` }))
+  downloadBlob(new Blob([text], { type: `${mime};charset=utf-8` }), filename)
+}
+
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
   a.download = filename
@@ -81,7 +111,7 @@ export function downloadText(text: string, filename: string, mime = 'text/csv') 
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'data'
+export const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'data'
 
 /** Save series (over a window) as CSV: the browser's download. */
 export async function exportSeries(projectId: string, names: string[], from?: number, to?: number, label = 'workbench-data') {

@@ -18,6 +18,7 @@
 //! Events: `data.series`, `data.changed`, `data.plots`, `data.sources`.
 
 pub mod formats;
+pub mod iq;
 pub mod plots;
 mod routes;
 pub mod series;
