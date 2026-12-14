@@ -317,6 +317,9 @@ pub struct Provider {
     /// The folder whose memory the account shares instead of the default account's
     /// (`ProviderConfig::memory_dir`), already checked to be a plain absolute path.
     pub memory_dir: Option<String>,
+    /// The account's sessions and those of the other accounts do not message each other
+    /// (`messages`, and for Claude Code `peers`).
+    pub own_messages: bool,
     /// A model server of your own instead of the vendor's.
     pub local: Option<LocalModelConfig>,
     /// A hosted model API reached with an API key.
@@ -415,6 +418,7 @@ fn build(id: &str, kind: ProviderKind, c: Option<&ProviderConfig>, agents: &Agen
         fallback: c.fallback.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect(),
         own_memory: c.own_memory,
         memory_dir: non_empty(&c.memory_dir),
+        own_messages: c.own_messages,
         local: c.local.clone(),
         api: c.api.clone(),
     }

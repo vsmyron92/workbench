@@ -62,7 +62,7 @@ they touch. Every tool is confined to the session's own project, except the debu
 
 | Tools | What they are for |
 | --- | --- |
-| `workbench_*` | Open a file, a diff, Markdown or a URL in your window; notify you; list sessions and read their output; start another session; propose a commit message; read changelists |
+| `workbench_*` | Open a file, a diff, Markdown or a URL in your window; notify you; list sessions and read their output; start another session and write to it; propose a commit message; read changelists |
 | `gitlab_*`, `github_*` | Pipelines and runs, job logs, failed tests, merge and pull requests with their diffs; comments, retries and new MRs/PRs |
 | `confluence_*`, `jira_*` | Search, read and write pages, comments, attachments and labels; issues, transitions and boards |
 | `workspace_*` | Create Workspace cards and add their steps: the way an agent hands you a report |
@@ -84,12 +84,37 @@ live avatar, as with the composer's **Avatar** option; where **Settings › Avat
 them one** or **Off**, or you turned the starting session's own avatar off, that start is refused and
 nothing is started.
 
-Claude Code sessions can also message each other (its own `SendMessage` and `ListAgents`, by
-session name): a session that gives its child a distinct `name` can message it and ask to be told
-when it is idle, instead of reading its terminal. A message arrives in the child as a prompt
-(`<cross-session-message from="…">`), so it is answered like any other prompt; a session in another
-permission mode may hold it for its user. Claude Code derives a name (`workbench-3f`) when none is
-given, which only `ListAgents` shows.
+### Messages between sessions
+
+Sessions of a project can write to each other, whatever CLI and account they run on: Claude Code on any of
+your accounts or on DeepSeek, Codex, Kimi Code, Gemini CLI, Aider. Ask for it in your own words ("tell the
+Codex session the parser changed, and let me know what it says").
+
+- **Claude Code and Codex** use the tool `workbench_send_message` (the other session's terminal id or title,
+  the text, and `notifyWhenIdle` to hear when that session is done). Being a tool that changes something, it
+  passes through the CLI's own permission prompt.
+- **Kimi Code, Gemini CLI, Aider and custom CLIs** have no Workbench tools, so they run a command:
+  `workbench message list` and `workbench message send <id or title> <text>` (`--notify-when-idle`; `-` reads
+  the text from standard input). A message they receive names the command that answers it; to have one write
+  first, tell it of the command. Codex in a dev container is told a `curl` form.
+
+The message arrives as a prompt that says which session wrote it, that it is not from you, and how to answer.
+It waits while the other session shows a dialog, is starting, or has text you typed and have not sent;
+into any CLI but Claude Code it goes only between turns. Messages keep their order. One that cannot go in for
+30 minutes, or whose session ends, is reported back to its sender. Waiting messages are lost when Workbench
+restarts.
+
+What a session may ask of another is what it may start: sessions of its own project only. One that asks
+before it acts cannot write to one that does not (a dangerous permission mode, Codex without its sandbox),
+except to answer it, and a **Restricted** session writes only to restricted ones. A session sends at most 30
+messages in 10 minutes. A custom CLI's session can write but not be written to: Workbench cannot tell its
+dialogs from its prompt. The text goes to the model provider of the session that receives it; set
+`own_messages = true` on an account that should keep to itself
+([More than one account](#more-than-one-account)).
+
+Claude Code sessions also have messages of their own (`SendMessage` and `ListAgents`, by session name). These
+reach every Claude Code session on this computer, in any project and started in a terminal too, whichever of
+your Claude accounts it runs on. A session in another permission mode may hold such a message for its user.
 
 **Restricted** (New session › options, Claude Code): the session starts with `claude --restricted`, for
 a repository you do not trust: no shell or code-running tools, no web fetch, files confined to the
@@ -231,6 +256,22 @@ project's `.claude/settings.local.json`) wins, and so does `CLAUDE_COWORK_MEMORY
 the account's `env`. Two sessions writing memory at once can overwrite each other. Sessions inside a
 dev container keep the container's memory, and on Windows, where links need a privilege, Codex and
 Gemini accounts keep their own.
+
+**Claude Code's own messages reach the sessions of all accounts.** (For Codex and the others, see
+[Messages between sessions](#messages-between-sessions).) Claude Code lists the sessions it can
+message in the account's folder (`sessions`), so the sessions of a second account would not see the first
+one's. When Workbench starts a session on an account, it makes that folder a link to the default account's
+(`~/.claude/sessions`). From then on the sessions of every account, the ones you start in a terminal too,
+find each other with `ListAgents` and reach each other with `SendMessage` as those of one account do, with
+Claude Code's own rules: a session in another permission mode may hold a message for you. Only the list of
+running sessions is shared, not logins, history or settings. A message is sent to the model of the account
+that receives it, so for an account that should keep to itself (an employer's, a hosted API) set
+`own_messages = true` in `[agents.providers.<name>]`: its sessions and the others' no longer list each
+other from its next session on, and Workbench carries no messages between them either (this half works for
+an account of any CLI, at once). A `sessions` folder that is a link of your own, or that holds anything but
+Claude Code's session records, is left alone. Sessions inside a dev container, and accounts on Windows,
+where links need a privilege, have Claude Code's own messages only within their account;
+`workbench_send_message` reaches them all the same.
 
 ### Signing an account in
 

@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.25.0 - 2026-12-14
+
+Agent sessions message each other whatever CLI and account they run on: Claude Code on any of your accounts or
+on DeepSeek, Codex, Kimi Code, Gemini CLI and Aider. See "Messages between sessions" in `docs/agents.md`.
+
+- **`workbench_send_message`.** A session writes to another running session of its project, by its terminal id
+  or title. The message arrives as a prompt that names the sender and says how to answer, and
+  `notifyWhenIdle` tells the sender when the other session is done. Claude Code and Codex use the tool; CLIs
+  without Workbench's tools use `workbench message list` and `workbench message send <to> <text>`.
+- **It never gets in your way.** A message waits while the other session shows a dialog, is starting, or has
+  text you typed and have not sent; into any CLI but Claude Code it goes only between turns. Messages keep
+  their order, and the sender is told when one could not be delivered (after 30 minutes, or when the session
+  ended).
+- **Held to the guard rails.** One project only; a session that asks before it acts cannot have one that does
+  not (a dangerous permission mode, Codex without its sandbox) act for it, except to answer it; a restricted
+  session writes only to restricted ones. At most 30 messages in 10 minutes per session. A session of a custom
+  CLI can send but not receive: Workbench cannot tell its dialogs from its prompt.
+- **Claude Code's own messages cross accounts.** Sessions on a second Claude account (or on a hosted API or a
+  local model with a folder of its own) appear in each other's `ListAgents` and are reached with `SendMessage`,
+  those you start in a terminal or in another project too. Workbench links the account's `sessions` folder, the
+  list of running sessions, to the default account's when its next session starts; logins, history and settings
+  stay apart. Not on Windows, nor in a dev container.
+- **`own_messages = true`** on an account (`[agents.providers.<name>]`) keeps its sessions out of both: a
+  message goes to the model provider of the session that receives it.
+- `workbench_start_session` names the new session's address for `workbench_send_message`. It used to name a
+  `SendMessage` address also where that could not arrive (a child on another account, a starter that is not
+  Claude Code).
+- A Claude Code session started outside Workbench is listed once on Home when accounts share the list.
+
 ## 0.24.0 - 2026-12-04
 
 I/Q and RF plots: the data viewer analyses I and Q samples, from an SDR, a radio's baseband or a script, as a

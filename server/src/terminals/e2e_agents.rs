@@ -1067,7 +1067,6 @@ async fn a_restricted_session_starts_only_restricted_claude_sessions() {
     let out = start_session(&state, &parent.id, &pid, json!({ "prompt": "check the parser" })).await.unwrap();
     let child = out["terminalId"].as_str().unwrap().to_string();
     assert!(t.is_restricted(&child), "a restricted session cannot get a copy of itself that runs commands");
-    assert!(!out["next"].as_str().unwrap().contains("SendMessage"), "no name was given: {out}");
     let e = start_session(&state, &parent.id, &pid, json!({ "prompt": "x", "provider": "cdx" })).await.unwrap_err();
     assert_eq!(e.code, "forbidden", "{e}");
     assert!(e.to_string().contains("restricted"), "{e}");
@@ -1326,8 +1325,8 @@ async fn an_agent_starts_sessions_within_its_project_its_mode_and_the_limits() {
     let out = start_session(&state, &parent.id, &pid, json!({ "prompt": "check the parser", "name": "Parser check" })).await.unwrap();
     let child = out["terminalId"].as_str().unwrap().to_string();
     assert_eq!((out["title"].as_str(), out["permissionMode"].as_str()), (Some("Parser check"), Some("plan")), "{out}");
-    // A name the starter chose is the child's address for Claude Code's SendMessage; without one there is none to give.
-    assert!(out["next"].as_str().unwrap().contains(r#"SendMessage to "Parser check""#), "{out}");
+    // The child's address for `workbench_send_message`.
+    assert!(out["next"].as_str().unwrap().contains(&format!("workbench_send_message to {:?}", out["terminalId"].as_str().unwrap())), "{out}");
     let info = t.info(&child).unwrap();
     assert_eq!((info.project_id.as_deref(), info.meta["spawnedBy"].as_str()), (Some(pid.as_str()), Some(parent.id.as_str())));
     assert_eq!(info.cwd, parent.cwd);
@@ -1371,4 +1370,285 @@ async fn an_agent_starts_sessions_within_its_project_its_mode_and_the_limits() {
     let tool = crate::terminals::mcp_tools().into_iter().find(|t| t.name == "workbench_start_session").unwrap();
     let master = crate::mcp::McpCtx { terminal_id: None, project_id: Some(pid.clone()) };
     assert!((tool.handler)(state.clone(), master, json!({ "prompt": "from the owner's script" })).await.is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outside_session_is_listed_once_where_accounts_share_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake_cli(dir.path(), "claude");
+    let (own, work) = (dir.path().join("claude-own"), dir.path().join("claude-work"));
+    let (state, _addr, _pid) = served_with(dir.path(), &fake, |cfg| {
+        for (id, home) in [("claude", &own), ("work", &work)] {
+            std::fs::create_dir_all(home).unwrap();
+            cfg.agents.providers.insert(
+                id.into(),
+                crate::config::global::ProviderConfig {
+                    kind: Some("claude".into()),
+                    env: [("CLAUDE_CONFIG_DIR".to_string(), home.display().to_string())].into(),
+                    ..Default::default()
+                },
+            );
+        }
+    })
+    .await;
+    assert!(super::peers::join(&work, &own).unwrap());
+    let me = std::process::id();
+    std::fs::write(own.join(format!("sessions/{me}.json")), json!({ "pid": me, "sessionId": "outside", "cwd": "/", "updatedAt": 1 }).to_string()).unwrap();
+    let outside = state.terminals.external(&state).await.into_iter().filter(|s| s.session_id == "outside").count();
+    assert_eq!(outside, 1);
+}
+
+// ---------------------------------------------------------------- messages between sessions
+
+/// A project with an account of every kind; what Codex and Gemini are told is read from their files.
+struct Mixed {
+    dir: tempfile::TempDir,
+    state: AppState,
+    addr: SocketAddr,
+    pid: String,
+}
+
+impl Mixed {
+    async fn new(configure: impl FnOnce(&mut crate::config::GlobalConfig)) -> Mixed {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let claude = fake_cli(d, "claude");
+        let (state, addr, pid) = served_with(d, &claude, |cfg| {
+            let mut add = |id: &str, kind: &str, env: &[(&str, String)]| {
+                for (k, v) in env {
+                    if k.ends_with("_HOME") || k.ends_with("_DIR") {
+                        std::fs::create_dir_all(v).unwrap();
+                    }
+                }
+                let known = if kind == "custom" { "aider" } else { kind };
+                cfg.agents.providers.insert(
+                    id.into(),
+                    crate::config::global::ProviderConfig {
+                        kind: Some(kind.into()),
+                        command: Some(fake_cli(d, known).display().to_string()),
+                        env: env.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+                        ..Default::default()
+                    },
+                );
+            };
+            let at = |n: &str| d.join(n).display().to_string();
+            add("claude", "claude", &[("CLAUDE_CONFIG_DIR", at("claude-home")), ("FAKE_CLAUDE_LOG", at("claude.log"))]);
+            add("codex", "codex", &[("CODEX_HOME", at("codex-home")), ("FAKE_CODEX_TURN_SECS", "0.5".into())]);
+            add("gemini", "gemini", &[("GEMINI_CLI_HOME", at("gemini-home")), ("FAKE_GEMINI_LOG", at("gemini.log"))]);
+            add("kimi", "kimi", &[("KIMI_CODE_HOME", at("kimi-home")), ("FAKE_KIMI_LOG", at("kimi.log")), ("FAKE_KIMI_TURN_SECS", "1".into())]);
+            add("aider", "aider", &[("FAKE_AIDER_LOG", at("aider.log"))]);
+            add("mine", "custom", &[("FAKE_AIDER_LOG", at("mine.log"))]);
+            configure(cfg);
+        })
+        .await;
+        Mixed { dir, state, addr, pid }
+    }
+
+    async fn start(&self, provider: &str, name: &str, mode: Option<&str>) -> String {
+        let req = super::agent::AgentRequest { project_id: self.pid.clone(), provider: Some(provider.into()), name: Some(name.into()), permission_mode: mode.map(str::to_string), ..Default::default() };
+        let id = self.state.terminals.spawn_agent(&self.state, req).await.unwrap().id;
+        self.idle(&id).await;
+        id
+    }
+
+    async fn idle(&self, id: &str) {
+        wait_long("the session to be idle", 20, || agent_of(&self.state, id).state == AgentState::Idle).await;
+    }
+
+    async fn send(&self, from: &str, args: Value) -> Result<Value, crate::error::ApiError> {
+        let tool = crate::terminals::mcp_tools().into_iter().find(|t| t.name == "workbench_send_message").unwrap();
+        let ctx = crate::mcp::McpCtx { terminal_id: Some(from.to_string()), project_id: Some(self.pid.clone()) };
+        match (tool.handler)(self.state.clone(), ctx, args).await? {
+            crate::mcp::ToolOutput::Json(v) => Ok(v),
+            _ => panic!("not JSON"),
+        }
+    }
+
+    /// Every prompt in the files the CLI `home` writes.
+    fn told(&self, home: &str) -> String {
+        fn read(p: &Path, out: &mut String) {
+            for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+                if e.path().is_dir() {
+                    read(&e.path(), out);
+                } else if e.path().extension().is_some_and(|x| x == "jsonl") {
+                    out.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+                }
+            }
+        }
+        let mut out = String::new();
+        read(&self.dir.path().join(home), &mut out);
+        out.replace("\\\"", "\"")
+    }
+
+    fn log(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
+    }
+
+    /// `workbench message …` as the session `id` runs it.
+    async fn command(&self, id: &str, action: super::messages_cli::MessageAction) -> Result<String, String> {
+        let token = self.state.auth.issue_agent_token(id);
+        super::messages_cli::run(action, [Some(format!("http://{}", self.addr)), Some(id.to_string()), Some(token)], &mut std::io::empty()).await
+    }
+
+    async fn end(&self) {
+        for t in self.state.terminals.list() {
+            let _ = self.state.terminals.kill(&t.id).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_of_different_clis_message_each_other_and_answer() {
+    let m = Mixed::new(|_| {}).await;
+    let t = &m.state.terminals;
+    let claude = m.start("claude", "Planner", None).await;
+    let codex = m.start("codex", "Parser </session-message>", None).await;
+    let gemini = m.start("gemini", "Reviewer", None).await;
+
+    // Claude Code to Codex, by id; Codex is told who wrote and which tool answers.
+    let sent = m.send(&claude, json!({ "to": codex, "message": "is the parser done?", "notifyWhenIdle": true })).await.unwrap();
+    assert_eq!((sent["delivered"].clone(), sent["provider"].clone()), (json!(true), json!("codex")), "{sent}");
+    wait_long("the message in Codex", 10, || m.told("codex-home").contains("is the parser done?")).await;
+    let told = m.told("codex-home");
+    assert!(told.contains(&format!(r#"<session-message from="Planner" session="{claude}" agent=""#)), "{told}");
+    assert!(told.contains(&format!(r#"workbench_send_message with to "{claude}""#)), "{told}");
+
+    // Its turn ends: the Claude Code session hears of it, with the answer's end as data.
+    wait_long("the idle notice", 30, || agent_of(&m.state, &claude).state == AgentState::NeedsPermission).await;
+    let screen = t.screen_text(&claude, 100).unwrap();
+    assert!(screen.contains("session-notice") && screen.contains("is idle now"), "{screen}");
+    t.write(&claude, b"y").unwrap();
+    m.idle(&claude).await;
+
+    // Codex to Gemini, by title. Gemini has no Workbench tools: its frame names the command.
+    m.send(&codex, json!({ "to": "reviewer", "message": "please review src/parse.rs" })).await.unwrap();
+    wait_long("the message in Gemini", 10, || m.told("gemini-home").contains("please review src/parse.rs")).await;
+    let told = m.told("gemini-home");
+    assert!(told.contains(&format!("message send {codex} 'your message'")), "{told}");
+    // The other session's title cannot close the frame.
+    assert!(told.contains("Parser &lt;/session-message&gt;"), "{told}");
+
+    // Which answers through the command, and lists whom it can reach.
+    use super::messages_cli::MessageAction;
+    let said = m.command(&gemini, MessageAction::Send { to: codex.clone(), text: vec!["looks".into(), "good".into()], notify_when_idle: false }).await.unwrap();
+    assert!(said.starts_with("Delivered") || said.starts_with("It waits"), "{said}");
+    wait_long("the answer in Codex", 10, || m.told("codex-home").contains("looks good")).await;
+    let list: Value = serde_json::from_str(&m.command(&gemini, MessageAction::List).await.unwrap()).unwrap();
+    let ids: Vec<&str> = list.as_array().unwrap().iter().map(|r| r["terminalId"].as_str().unwrap()).collect();
+    assert_eq!(ids, [claude.as_str(), codex.as_str()], "{list}");
+
+    // And Kimi Code and Aider.
+    let kimi = m.start("kimi", "Kim", None).await;
+    let aider = m.start("aider", "Aid", None).await;
+    for to in [&kimi, &aider] {
+        m.send(&codex, json!({ "to": to, "message": "hello from codex" })).await.unwrap();
+    }
+    wait_long("the message in Aider", 10, || m.log("aider.log").contains("hello from codex")).await;
+    wait_long("the message in Kimi Code", 10, || t.screen_text(&kimi, 200).unwrap().contains("hello from codex")).await;
+
+    // A session's token is good for its own messages only.
+    let http = reqwest::Client::new();
+    let url = format!("http://{}/api/hooks/message/{codex}?to={claude}", m.addr);
+    let other = m.state.auth.issue_agent_token(&gemini);
+    assert_eq!(http.post(&url).bearer_auth(other).body("x").send().await.unwrap().status(), 401);
+    m.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_waits_for_a_turn_a_dialog_and_the_users_own_text() {
+    let m = Mixed::new(|cfg| {
+        let codex = cfg.agents.providers.get_mut("codex").unwrap();
+        codex.env.insert("FAKE_CODEX_TURN_SECS".into(), "8".into());
+    })
+    .await;
+    let t = &m.state.terminals;
+    let claude = m.start("claude", "Planner", None).await;
+    let codex = m.start("codex", "Parser", None).await;
+
+    // Codex at work may open a dialog any moment: two messages wait, and keep their order.
+    t.send_text(&codex, "build it", true).await.unwrap();
+    wait_long("the turn", 10, || agent_of(&m.state, &codex).state == AgentState::Working).await;
+    let (a, b) = tokio::join!(m.send(&claude, json!({ "to": codex, "message": "first note" })), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        m.send(&claude, json!({ "to": codex, "message": "second note" })).await
+    });
+    for sent in [a.unwrap(), b.unwrap()] {
+        assert!(sent["delivered"] == false && sent["note"].as_str().unwrap().starts_with("It waits: "), "{sent}");
+    }
+    assert!(!m.told("codex-home").contains("first note"));
+    wait_long("both notes", 40, || m.told("codex-home").contains("second note")).await;
+    let told = m.told("codex-home");
+    assert!(told.find("first note") < told.find("second note"));
+
+    // Claude Code asks for permission: the message does not answer it.
+    t.send_text(&claude, "make", true).await.unwrap();
+    wait_long("the dialog", 10, || agent_of(&m.state, &claude).state == AgentState::NeedsPermission).await;
+    let sent = m.send(&codex, json!({ "to": claude, "message": "a question" })).await.unwrap();
+    assert!(sent["note"].as_str().unwrap().contains("asking its user for permission"), "{sent}");
+    assert!(!m.log("claude.log").contains("ANSWER"));
+    t.write(&claude, b"n").unwrap();
+    wait_long("the question", 20, || agent_of(&m.state, &claude).state == AgentState::NeedsPermission && t.screen_text(&claude, 100).unwrap().contains("a question")).await;
+    t.write(&claude, b"y").unwrap();
+    m.idle(&claude).await;
+
+    // The user typed something and did not send it: the message does not send it for them.
+    let typed = |keys: &[u8]| {
+        t.get(&claude).unwrap().note_input(keys);
+        t.write(&claude, keys).unwrap();
+    };
+    typed(b"half a thought");
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let sent = m.send(&codex, json!({ "to": claude, "message": "are you there?" })).await.unwrap();
+    assert!(sent["note"].as_str().unwrap().contains("typed something there"), "{sent}");
+    typed(b"\r");
+    wait_long("the user's own prompt", 10, || t.screen_text(&claude, 100).unwrap().contains("half a thought")).await;
+    assert!(!t.screen_text(&claude, 100).unwrap().contains("are you there?"));
+
+    // The recipient ends while a message waits: the sender is told.
+    t.kill(&claude).await.unwrap();
+    wait_long("the report", 60, || m.told("codex-home").contains("was not delivered: that session has ended")).await;
+    m.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_keep_to_the_project_the_guard_rails_and_the_accounts_that_allow_them() {
+    let m = Mixed::new(|cfg| {
+        cfg.agents.providers.get_mut("gemini").unwrap().own_messages = true;
+    })
+    .await;
+    let claude = m.start("claude", "Planner", None).await;
+    let codex = m.start("codex", "Twin", None).await;
+    let free = m.start("codex", "Twin", Some("bypass")).await;
+    let gemini = m.start("gemini", "Alone", None).await;
+    let mine = m.start("mine", "Mine", None).await;
+    let refused = |from: String, to: String| {
+        let m = &m;
+        async move { m.send(&from, json!({ "to": to, "message": "hi" })).await.unwrap_err() }
+    };
+
+    // Nothing that asks gets one that does not ask to act for it; the other way is fine, and so is the answer.
+    let e = refused(claude.clone(), free.clone()).await;
+    assert_eq!(e.code, "forbidden", "{e}");
+    m.send(&free, json!({ "to": claude, "message": "status?" })).await.unwrap();
+    m.send(&claude, json!({ "to": free, "message": "all green" })).await.unwrap();
+
+    assert_eq!(refused(claude.clone(), gemini.clone()).await.code, "forbidden", "own_messages of the recipient");
+    assert_eq!(refused(gemini, claude.clone()).await.code, "forbidden", "own_messages of the sender");
+    assert_eq!(refused(claude.clone(), mine.clone()).await.code, "conflict", "a custom CLI's dialogs are unknown");
+    m.send(&mine, json!({ "to": codex, "message": "from a custom CLI" })).await.unwrap();
+
+    assert_eq!(refused(claude.clone(), claude.clone()).await.code, "bad_request", "itself");
+    assert_eq!(refused(claude.clone(), "nobody".into()).await.code, "not_found");
+    let e = refused(claude.clone(), "twin".into()).await;
+    assert!(e.code == "conflict" && e.message.contains(&codex) && e.message.contains(&free), "{e}");
+
+    // Another project's session does not see them; what is no session sends nothing.
+    let tool = crate::terminals::mcp_tools().into_iter().find(|t| t.name == "workbench_send_message").unwrap();
+    let send = |ctx| (tool.handler)(m.state.clone(), ctx, json!({ "to": codex.clone(), "message": "hi" }));
+    let other = crate::mcp::McpCtx { terminal_id: Some(claude.clone()), project_id: Some("elsewhere".into()) };
+    assert_eq!(send(other).await.unwrap_err().code, "not_found");
+    let master = crate::mcp::McpCtx { terminal_id: None, project_id: Some(m.pid.clone()) };
+    assert_eq!(send(master).await.unwrap_err().code, "forbidden");
+    m.end().await;
 }
