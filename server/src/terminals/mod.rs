@@ -50,7 +50,10 @@ mod input;
 mod kimi;
 mod local;
 mod memory;
+mod messages;
+mod messages_cli;
 mod models;
+mod peers;
 mod permission;
 mod providers;
 mod pty;
@@ -151,6 +154,7 @@ fn container_exec(info: &TerminalInfo) -> Option<(String, String)> {
     let docker = c.get("docker").and_then(Value::as_str).unwrap_or("docker").to_string();
     Some((docker, id))
 }
+pub use messages_cli::{ABOUT as MESSAGE_ABOUT, MessageArgs, cli as cli_message};
 pub use statusline::cli_statusline;
 pub use tools::mcp_tools;
 
@@ -427,6 +431,8 @@ pub(crate) struct Entry {
     /// keeps the sid naming that session (Windows reuses pids).
     pub lingering: Mutex<Vec<(util::os::session::Handle, u32)>>,
     pub rt: Mutex<hooks::AgentRt>,
+    /// Messages of other sessions on their way in.
+    pub mail: messages::Mailbox,
     /// Signalled by the SessionStart hook (restores wait for it before starting the next).
     pub started: Notify,
     /// When the user last typed into the terminal (ms), so programmatic sends can wait.
@@ -466,6 +472,18 @@ impl Entry {
         if is_typing(data) {
             self.last_typed_at.store(util::now_ms(), Ordering::Relaxed);
         }
+        // Keys that answer a dialog are no draft.
+        let at_prompt = self.rec.lock().info.agent.as_ref().is_some_and(|a| agent::accepts_prompt(a.state));
+        if at_prompt {
+            let mut rt = self.rt.lock();
+            rt.draft = input::draft_after(rt.draft, data);
+        }
+    }
+
+    /// Workbench put `text` into the input box and pressed Enter (`sent`), or left it there.
+    pub fn note_sent_or_left(&self, text: &str, sent: bool) {
+        let mut rt = self.rt.lock();
+        rt.draft = if sent { 0 } else { rt.draft + text.chars().count() };
     }
 
     /// Claude Code: a permission request is pending and a key is about to reach the
@@ -790,6 +808,7 @@ impl Terminals {
             redact: Mutex::new(vec![]),
             lingering: Mutex::new(vec![]),
             rt: Mutex::new(hooks::AgentRt::default()),
+            mail: messages::Mailbox::default(),
             started: Notify::new(),
             last_typed_at: std::sync::atomic::AtomicI64::new(0),
             last_resized_at: std::sync::atomic::AtomicI64::new(0),
@@ -1301,6 +1320,7 @@ impl Terminals {
             tokio::time::sleep(Duration::from_millis(delay)).await;
             pty.write_wait(Bytes::from_static(b"\r")).await.map_err(ApiError::conflict)?;
         }
+        entry.note_sent_or_left(text, submit);
         Ok(())
     }
 

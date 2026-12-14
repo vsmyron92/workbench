@@ -66,6 +66,7 @@ pub fn router() -> Router<AppState> {
         // Tool payloads (file contents) can be large; hooks must never fail on size.
         .route("/api/hooks/claude/{id}", post(hook).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/hooks/claude/{id}/status", post(status_line))
+        .route("/api/hooks/message/{id}", get(message_list).post(message_send))
 }
 
 fn check_id(id: &str) -> ApiResult<()> {
@@ -744,6 +745,33 @@ fn authorize_hook(state: &AppState, headers: &HeaderMap, id: &str) -> ApiResult<
     } else {
         Err(ApiError::unauthorized("invalid agent token"))
     }
+}
+
+/// The caller of a message route as the MCP tools see it.
+fn message_caller(state: &AppState, id: &str, headers: &HeaderMap) -> ApiResult<crate::mcp::McpCtx> {
+    check_id(id)?;
+    authorize_hook(state, headers, id)?;
+    Ok(crate::mcp::McpCtx { terminal_id: Some(id.to_string()), project_id: state.terminals.require(id)?.info().project_id })
+}
+
+/// `workbench message list`.
+async fn message_list(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let ctx = message_caller(&state, &id, &headers)?;
+    Ok(Json(state.terminals.message_list(&state, &ctx)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageQuery {
+    to: String,
+    #[serde(default)]
+    notify_when_idle: bool,
+}
+
+/// `workbench message send`, and `curl` in a dev container: the body is the message.
+async fn message_send(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<MessageQuery>, headers: HeaderMap, body: String) -> ApiResult<Json<super::messages::Sent>> {
+    let ctx = message_caller(&state, &id, &headers)?;
+    Ok(Json(state.terminals.message(&state, &ctx, &q.to, &body, q.notify_when_idle).await?))
 }
 
 /// Claude Code HTTP hook. Always answers `{}`: Workbench observes, never decides.

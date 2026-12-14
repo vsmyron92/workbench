@@ -64,6 +64,9 @@ pub struct AgentRt {
     /// output flowed and stopped). `ask` without a terminal only picks such a session:
     /// right after startup a trust or login dialog may be up.
     pub turn_done: bool,
+    /// About how many characters the user typed or pasted into the input box since they last sent
+    /// or cleared it (`input::draft_after`): another session's message must not go in after them.
+    pub draft: usize,
 }
 
 /// What a hook changed.

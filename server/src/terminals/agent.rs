@@ -25,6 +25,7 @@ use super::activity::Activity;
 use super::hooks::{self, AgentRt};
 use super::memory;
 use super::models;
+use super::peers;
 use super::permission;
 use super::providers::{self, Continue, LaunchArgs, Provider, ProviderKind};
 use super::store::AgentLaunch;
@@ -345,6 +346,21 @@ async fn share_memory(provider: &providers::Provider, env: &[(String, Option<Str
     }
     if let Ok(Err(e)) = tokio::task::spawn_blocking(move || memory::link_shared(kind, &account, &default)).await {
         tracing::warn!("sharing the default account's memory: {e}");
+    }
+}
+
+/// Before a Claude Code session of an account: its live sessions are listed with the
+/// default account's, so the sessions of all accounts can message each other (see `peers`),
+/// unless the account has `own_messages`. Never fails the launch.
+async fn share_sessions(provider: &providers::Provider, claude_dir: &Path) {
+    // As in `share_memory`: the default account is the real one, tests must not touch it.
+    if cfg!(test) {
+        return;
+    }
+    let (own, account, default) = (provider.own_messages, claude_dir.to_path_buf(), transcript::claude_dir(None));
+    let done = tokio::task::spawn_blocking(move || if own { peers::leave(&account, &default) } else { peers::join(&account, &default) }).await;
+    if let Ok(Err(e)) = done {
+        tracing::warn!("listing the account's sessions with the default account's: {e}");
     }
 }
 
@@ -747,6 +763,10 @@ const BRIEF_OPENINGS: [&str; 4] = [
 /// (`BRIEF_OPENINGS`) or by the start of that cut off with '…'. A prompt that quotes the mark
 /// anywhere else keeps every word.
 fn own_prompt(text: &str) -> Option<&str> {
+    // Another session's message is not the user's either.
+    if super::messages::injected(text) {
+        return None;
+    }
     let mark = crate::avatar::BRIEF_MARK;
     let placed = |before: &str| before.is_empty() || before.ends_with(char::is_whitespace) || before.ends_with(crate::avatar::BRIEF_TAGS.0);
     let opens = |after: &str| {
@@ -1086,7 +1106,7 @@ impl Terminals {
         self.get(id).is_some_and(|e| e.rec.lock().launch.as_ref().is_some_and(|l| l.restricted))
     }
 
-    fn runs_unrestricted(&self, state: &AppState, id: &str) -> bool {
+    pub(super) fn runs_unrestricted(&self, state: &AppState, id: &str) -> bool {
         let Some(e) = self.get(id) else { return false };
         let (kind, mode) = {
             let r = e.rec.lock();
@@ -1330,6 +1350,7 @@ impl Terminals {
         launch.add_dirs = add_dirs;
         let cfg = state.config.read().agents.clone();
         let claude_dir = transcript::claude_dir(env_value(&env, "CLAUDE_CONFIG_DIR").as_deref());
+        share_sessions(&provider, &claude_dir).await;
 
         // A session closed before its first prompt has no transcript: resuming it would
         // fail, so start it again under the same id.
@@ -2685,10 +2706,12 @@ impl Terminals {
                 return Err(ApiError::conflict("the terminal is not running"));
             }
             if dialog() {
+                entry.note_sent_or_left(text, false);
                 return Err(ApiError::conflict(PASTED_NOT_SENT));
             }
             pty.write_wait(Bytes::from_static(b"\r")).await.map_err(ApiError::conflict)?;
         }
+        entry.note_sent_or_left(text, submit);
         Ok(())
     }
 
@@ -3033,12 +3056,16 @@ impl Terminals {
         };
         let dirs = claude_dirs(&state.config.read().agents);
         let mut list = tokio::task::spawn_blocking(move || dirs.iter().flat_map(|d| transcript::read_live_sessions(d)).collect::<Vec<_>>()).await.unwrap_or_default();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        // Accounts list their sessions in one folder (`peers`), so a session is read once for each.
+        let mut seen = HashSet::new();
         // The pid as the session file has it: a negative one is no process.
-        list.retain(|s| u32::try_from(s.pid).is_ok_and(|p| crate::util::os::proc::pid_alive(p) && !pids.contains(&p)) && !sessions.contains(&s.session_id));
+        list.retain(|s| {
+            u32::try_from(s.pid).is_ok_and(|p| crate::util::os::proc::pid_alive(p) && !pids.contains(&p)) && !sessions.contains(&s.session_id) && seen.insert(s.pid)
+        });
         for s in &mut list {
             s.project_id = state.projects.find_by_path(Path::new(&s.cwd)).map(|p| p.id.clone());
         }
-        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         list
     }
 }

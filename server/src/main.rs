@@ -74,6 +74,9 @@ enum Command {
     // Inside a hosted session whose CLI has no Workbench tools (avatar::cli).
     #[command(about = avatar::ABOUT)]
     Avatar(avatar::AvatarArgs),
+    // The same for messages to other sessions (terminals::messages).
+    #[command(about = terminals::MESSAGE_ABOUT)]
+    Message(terminals::MessageArgs),
     // The process a picture of an avatar is drawn in: started by the server itself, with the
     // look on standard input (avatar::draw).
     #[command(name = avatar::DRAW_COMMAND, hide = true)]
@@ -107,6 +110,7 @@ fn main() -> anyhow::Result<()> {
         Command::GitEditor { mode, dir, file } => git::cli_git_editor(&mode, &dir, &file),
         Command::Statusline => terminals::cli_statusline(),
         Command::Avatar(args) => avatar::cli(args),
+        Command::Message(args) => terminals::cli_message(args),
         Command::AvatarDraw => avatar::draw_child(),
         Command::Service(args) => platform::service::cli(args),
         Command::Update(args) => platform::update::cli(args),

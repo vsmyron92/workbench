@@ -32,6 +32,29 @@ pub fn typed_payload(text: &str) -> Vec<u8> {
     sanitize(text).replace('\n', "\r").into_bytes()
 }
 
+/// How much unsent text an input box that held about `draft` characters holds after the user's
+/// `data`. An estimate: what a CLI makes of other keys (history, completion, word deletion) is
+/// its own affair, and only whether something stands there matters.
+pub fn draft_after(mut draft: usize, data: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(data);
+    if let Some(pasted) = text.strip_prefix("\x1b[200~") {
+        return draft + pasted.trim_end_matches("\x1b[201~").chars().count();
+    }
+    if text.starts_with('\x1b') {
+        return draft;
+    }
+    for c in text.chars() {
+        match c {
+            // Enter, Ctrl-C, Ctrl-U.
+            '\r' | '\x03' | '\x15' => draft = 0,
+            '\x7f' | '\x08' => draft = draft.saturating_sub(1),
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            _ => draft += 1,
+        }
+    }
+    draft
+}
+
 /// Named keys the UI and API may send without a terminal socket.
 pub fn key_bytes(name: &str) -> Option<&'static [u8]> {
     Some(match name {
@@ -73,6 +96,18 @@ pub fn quote_path(p: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_is_what_was_typed_and_not_sent() {
+        let after = |keys: &[&str]| keys.iter().fold(0, |n, k| draft_after(n, k.as_bytes()));
+        assert_eq!(after(&["f", "i", "x"]), 3);
+        assert_eq!(after(&["fix", "\x7f", "\x7f", "\x7f", "\x7f"]), 0);
+        assert_eq!(after(&["fix it", "\r"]), 0);
+        assert_eq!(after(&["fix it", "\x03"]), 0);
+        assert_eq!(after(&["\x1b[A", "\x1b[I", "\x1b"]), 0);
+        // A pasted line break sends nothing.
+        assert_eq!(after(&["\x1b[200~a\rb\x1b[201~"]), 3);
+    }
 
     #[test]
     fn sanitize_strips_controls_but_keeps_tabs_newlines_and_unicode() {

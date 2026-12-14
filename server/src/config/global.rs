@@ -217,6 +217,11 @@ pub struct ProviderConfig {
     /// `<dir>/.gemini/GEMINI.md`. An absolute path or one starting with `~/`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_dir: Option<String>,
+    /// Keep this account's sessions and those of the other accounts from messaging each other,
+    /// through Workbench (`workbench_send_message`) and through Claude Code's own `ListAgents`.
+    /// Default `false`: sessions message each other whatever account they run on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_messages: bool,
     /// A default permission preset of the provider. Dangerous presets (Codex `bypass`,
     /// Kimi `yolo`/`auto`, Gemini `yolo`, Aider `yes-always`) are never defaults: the user
     /// picks them per session.
