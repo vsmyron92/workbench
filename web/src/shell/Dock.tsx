@@ -1,7 +1,7 @@
 // The center area: IDE-style tabs and splits (dockview). Panels are the kinds
 // features register; the layout is saved per browser and restored on load.
 
-import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Component, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   DockviewReact,
   themeAbyss,
@@ -13,7 +13,7 @@ import {
 import 'dockview-react/dist/styles/dockview.css'
 import { useUi } from '@/state/store'
 import { Loading, ErrorBox } from '@/ui'
-import { isColumnKind, noteActiveGroup, openPanel, setDockApi } from './actions'
+import { isColumnKind, noteActiveGroup, notePanelClosed, openPanel, setDockApi } from './actions'
 import { panelDefs, startPanel } from './registry'
 import { Welcome } from './Welcome'
 import type { PanelProps } from './types'
@@ -98,6 +98,13 @@ const components = new Proxy({} as Record<string, ReturnType<typeof makeHost>>, 
   },
 })
 
+/** The page is being left: dockview may take its panels down, and they are not closed. */
+let unloading = false
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => (unloading = true))
+  window.addEventListener('pageshow', () => (unloading = false))
+}
+
 function Watermark() {
   return <Welcome />
 }
@@ -107,6 +114,14 @@ export function Dock() {
   const [dock, setDock] = useState<DockviewApi | null>(null)
   const shown = useRef<string | null | undefined>(undefined)
   const saveTimer = useRef<number | undefined>(undefined)
+  const alive = useRef(true)
+  // Before dockview's own clean-up, which removes every panel.
+  useLayoutEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
 
   const onReady = useMemo(
     () => (e: DockviewReadyEvent) => {
@@ -122,6 +137,12 @@ export function Dock() {
         saveTimer.current = window.setTimeout(() => saveLayout(api, key), 400)
       })
       api.onDidActiveGroupChange((g) => noteActiveGroup(g))
+      // A panel closed for good: not while another project's layout is put in place
+      // (`shown.current` is undefined then), nor while the dock goes away.
+      api.onDidRemovePanel((p) => {
+        if (shown.current === undefined || !alive.current || unloading) return
+        notePanelClosed({ id: p.id, kind: p.view.contentComponent, params: (p.params ?? {}) as Record<string, unknown> })
+      })
       // dockview 8.3: removing the active group disposes it and *then* deactivates it,
       // which re-creates the group's watermark (our Welcome) as a React portal nobody
       // disposes: ~75 DOM nodes and ~150 listeners per closed document column. The

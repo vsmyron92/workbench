@@ -40,7 +40,14 @@ export function handleUiOpen(d: UiOpen) {
   const { params, scoped } = scopeUiOpen(kind, raw, typeof raw.projectId === 'string' ? knownRepos(raw.projectId) : [])
   const title = d.title ?? undefined
   if (!getDockApi()) {
-    // Phone layout: no panels. Offer web pages in a new browser tab instead.
+    // Phone layout: a page of Workbench's browser is offered in the Web tab.
+    if (kind === 'browser') {
+      toast('info', `An agent opened ${title ?? 'a web page'}`, {
+        action: { label: 'Open', run: () => openPanel({ kind, id: d.id || panelIdFor(kind, params), title, params }) },
+      })
+      return
+    }
+    // Other panels: none. Offer web pages in a new browser tab instead.
     const url = typeof params.url === 'string' && /^https?:\/\//.test(params.url) ? params.url : null
     if (url) toast('info', `An agent opened ${title ?? url}`, { action: { label: 'Open', run: () => window.open(url, '_blank', 'noopener') } })
     return

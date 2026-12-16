@@ -26,6 +26,7 @@ export const FEATURES = {
   networkRoots: 'networkRoots',
   services: 'services',
   selfUpdate: 'selfUpdate',
+  browser: 'browser',
 } as const
 
 export type Feature = (typeof FEATURES)[keyof typeof FEATURES]

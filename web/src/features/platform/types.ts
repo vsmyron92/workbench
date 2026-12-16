@@ -154,11 +154,39 @@ export interface GlobalConfig {
    * has one when the user gave it one, or with `any` whenever it uses one.
    */
   avatar?: { enabled?: boolean | null; sessions?: 'asked' | 'any' | null } | null
+  /**
+   * Workbench's browser (server/src/browser BrowserConfig). `enabled` (default true); `signins`
+   * (default `own`): its own profile, or `chrome`, a copy of a Chrome profile's sign-ins;
+   * `chrome_profile` (default the one Chrome used last); `program`, `password_store`: rarely set.
+   */
+  browser?: {
+    enabled?: boolean | null
+    signins?: 'own' | 'chrome' | null
+    chrome_profile?: string | null
+    program?: string | null
+    password_store?: string | null
+  } | null
   extra_roots: string[]
   secrets: Record<string, SecretRef>
 }
 
 /** GET /api/settings */
+/** GET /api/browser (server/src/browser/mod.rs `status`): Settings › Browser. */
+export interface BrowserStatus {
+  available: boolean
+  unsupported: string | null
+  enabled: boolean
+  signins: 'own' | 'chrome' | null
+  chromeProfile: string | null
+  passwordStore: string | null
+  program: string | null
+  browsers: { name: string; program: string; userData: string | null }[]
+  profileSource: string | null
+  profiles: { dir: string; name: string; signedIn: boolean }[]
+  running: { version: string; program: string; name: string; signins: 'own' | 'chrome'; profile: string | null; note: string | null; tabs: number } | null
+  error: string | null
+}
+
 export interface SettingsInfo {
   config: GlobalConfig
   hash: string

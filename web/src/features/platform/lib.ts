@@ -20,6 +20,9 @@ export function panelIdFor(kind: string, params: Params): string {
       return kind
     case 'terminal':
       return `terminal:${str(params.terminalId)}`
+    case 'browser':
+      // A page's own panel; a URL without a page yet becomes one (BrowserPanel).
+      return params.tabId ? `browser:${str(params.tabId)}` : `browser:new:${str(params.url)}`
     case 'editor':
     case 'markdown':
       return `${kind}:${pid}:${str(params.path)}`

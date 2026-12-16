@@ -1,0 +1,298 @@
+/* Browser feature: pages of Workbench's browser drawn live. Tokens only. */
+
+/* ---------------------------------------------------------------- the page */
+.wb-browser-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.wb-browser-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-elevated);
+  outline: none;
+}
+/* The keyboard goes to the page: a thin line in the focus colour says so. */
+.wb-browser-stage.focused {
+  box-shadow: inset 0 0 0 1px var(--focus);
+}
+.wb-browser-canvas {
+  display: block;
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  cursor: default;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+/* The hidden field that takes keys, pasted text and a phone's keyboard. */
+.wb-browser-keys {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+  font-size: 16px; /* no zoom on iOS when it takes the focus */
+  caret-color: transparent;
+}
+.wb-browser-loadbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 50% 100%;
+  background-repeat: no-repeat;
+  animation: wb-browser-load 1.1s ease-in-out infinite;
+  z-index: 2;
+  pointer-events: none;
+}
+@keyframes wb-browser-load {
+  from {
+    background-position: -50% 0;
+  }
+  to {
+    background-position: 150% 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wb-browser-loadbar {
+    animation: none;
+    background: var(--accent);
+    opacity: 0.6;
+  }
+}
+.wb-browser-veil {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--fg-muted);
+  font-size: var(--fs-sm);
+  z-index: 3;
+}
+.wb-browser-veil.solid {
+  background: var(--bg);
+}
+.wb-browser-veil.dim {
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+}
+.wb-browser-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(420px, calc(100% - 24px));
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+}
+.wb-browser-dialog-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
+}
+
+/* ---------------------------------------------------------------- desktop panel */
+.wb-browser-panel {
+  background: var(--bg);
+}
+.wb-browser-bar {
+  gap: 4px;
+  background: var(--bg-panel);
+}
+.wb-browser-bar form {
+  gap: 4px;
+}
+.wb-browser-url {
+  width: 100%;
+  font-family: var(--font-mono);
+}
+.wb-browser-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  background: var(--bg-hover);
+  color: var(--fg-muted);
+  flex: none;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wb-browser-chip.accent {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.wb-browser-chip.danger {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+/* ---------------------------------------------------------------- phone tab */
+.wb-browser-mobile {
+  position: relative;
+  background: var(--bg);
+}
+.wb-browser-mbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  flex: none;
+}
+.wb-browser-mbar form {
+  min-width: 0;
+}
+.wb-browser-mbar .wb-input {
+  width: 100%;
+  height: 32px;
+}
+.wb-browser-mbar .wb-btn {
+  min-width: 36px;
+  height: 36px;
+  justify-content: center;
+}
+.wb-browser-count span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 3px;
+  border: 1.5px solid currentColor;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.wb-browser-kbd {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 4;
+}
+.wb-browser-keyrow {
+  display: flex;
+  gap: 4px;
+  padding: 4px 6px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+  overflow-x: auto;
+  flex: none;
+}
+.wb-browser-keyrow button {
+  flex: 1 0 auto;
+  min-width: 38px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.wb-browser-sheet {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  z-index: 5;
+}
+.wb-browser-sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 6px 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+.wb-browser-new {
+  padding: 8px;
+  flex: none;
+}
+.wb-browser-mrow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.wb-browser-mrow.current {
+  background: var(--bg-active-muted);
+}
+.wb-browser-mrow-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  font: inherit;
+}
+.wb-browser-mrow-main > svg {
+  margin-top: 2px;
+  flex: none;
+}
+.wb-browser-mrow-by {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--accent);
+}
+
+/* Whose sign-ins the browser has, until it is chosen (SigninsBanner.tsx). */
+.wb-browser-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-bg);
+  font-size: var(--fs-sm);
+  flex: none;
+}

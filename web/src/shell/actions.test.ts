@@ -67,3 +67,29 @@ describe('the agents column', () => {
     setColumnHost(null)
   })
 })
+
+describe('closed panels', () => {
+  it('tell the listeners of their kind, and a failing listener does not stop the others', async () => {
+    const { notePanelClosed, onPanelClosed } = await import('./actions')
+    const seen: string[] = []
+    const off = onPanelClosed('browser', (p) => seen.push(`${p.id}:${String(p.params.tabId)}`))
+    const off2 = onPanelClosed('browser', () => {
+      throw new Error('boom')
+    })
+    const off3 = onPanelClosed('browser', (p) => seen.push(`again:${p.id}`))
+    const quiet = console.error
+    console.error = () => {}
+    try {
+      notePanelClosed({ id: 'browser:b1', kind: 'browser', params: { tabId: 'b1' } })
+      notePanelClosed({ id: 'editor:x', kind: 'editor', params: {} })
+    } finally {
+      console.error = quiet
+    }
+    expect(seen).toEqual(['browser:b1:b1', 'again:browser:b1'])
+    off()
+    off2()
+    off3()
+    notePanelClosed({ id: 'browser:b2', kind: 'browser', params: { tabId: 'b2' } })
+    expect(seen).toHaveLength(2)
+  })
+})
