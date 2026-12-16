@@ -10,6 +10,7 @@ import type {
   ActivityEvent,
   ActivityFeed,
   ApplyResult,
+  BrowserStatus,
   GlobalConfig,
   LocalModels,
   McpCall,
@@ -39,6 +40,7 @@ export const pk = {
   update: ['platform', 'update'] as const,
   usage: ['platform', 'usage'] as const,
   signin: ['platform', 'signin'] as const,
+  browser: ['platform', 'browser'] as const,
 }
 
 /** Which agent accounts are at their usage limit, and how full their windows are; `agent.usage` keeps it live. */
@@ -93,6 +95,17 @@ export function usePushInfo() {
   const qc = useQueryClient()
   useEvent('push.changed', () => void qc.invalidateQueries({ queryKey: pk.push }))
   return useQuery({ queryKey: pk.push, queryFn: () => api.get<PushInfo>('/api/push'), staleTime: 60_000 })
+}
+
+/** Workbench's browser: what is installed, whose sign-ins it has, whether it runs. */
+export function useBrowserStatus() {
+  const qc = useQueryClient()
+  useEvent('browser.closed', () => void qc.invalidateQueries({ queryKey: pk.browser }))
+  return useQuery({ queryKey: pk.browser, queryFn: () => api.get<BrowserStatus>('/api/browser'), refetchInterval: 15_000 })
+}
+
+export async function stopBrowser() {
+  await api.post('/api/browser/stop')
 }
 
 export function useSettings() {

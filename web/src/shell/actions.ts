@@ -153,6 +153,39 @@ export function closePanel(id: string) {
   if (p) dockApi!.removePanel(p)
 }
 
+/** A panel of the dock that a person (or `closePanel`) closed. */
+export interface ClosedPanel {
+  id: string
+  kind: string
+  params: Record<string, unknown>
+}
+
+const closedListeners = new Map<string, Set<(p: ClosedPanel) => void>>()
+
+/**
+ * Call `fn` when a dock panel of `kind` is closed: its tab's ×, Close Others, `closePanel`.
+ * Not when the dock is cleared to show another project's layout, nor when the page unloads:
+ * those panels come back with the layout. For what a panel owns on the server (a page of
+ * Workbench's browser).
+ */
+export function onPanelClosed(kind: string, fn: (p: ClosedPanel) => void): () => void {
+  let set = closedListeners.get(kind)
+  if (!set) closedListeners.set(kind, (set = new Set()))
+  set.add(fn)
+  return () => set!.delete(fn)
+}
+
+/** The dock lost a panel for good (shell/Dock.tsx). */
+export function notePanelClosed(p: ClosedPanel) {
+  closedListeners.get(p.kind)?.forEach((fn) => {
+    try {
+      fn(p)
+    } catch (e) {
+      console.error(`panel close listener of ${p.kind} failed`, e)
+    }
+  })
+}
+
 export function focusPanel(id: string): boolean {
   const p = dockApi?.getPanel(id)
   p?.api.setActive()

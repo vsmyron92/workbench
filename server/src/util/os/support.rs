@@ -28,10 +28,12 @@ pub enum Feature {
     /// Workbench installing a newer release over itself and restarting into it
     /// (`platform::update`); looking for one works everywhere.
     SelfUpdate,
+    /// Workbench's browser: pages shown as tabs, driven by the user and by agents (`browser`).
+    Browser,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 7] = [
+    pub const ALL: [Feature; 8] = [
         Feature::Devcontainer,
         Feature::DesktopNotifications,
         Feature::GdbAttach,
@@ -39,6 +41,7 @@ impl Feature {
         Feature::NetworkRoots,
         Feature::Services,
         Feature::SelfUpdate,
+        Feature::Browser,
     ];
 
     pub fn key(self) -> &'static str {
@@ -50,6 +53,7 @@ impl Feature {
             Feature::NetworkRoots => "networkRoots",
             Feature::Services => "services",
             Feature::SelfUpdate => "selfUpdate",
+            Feature::Browser => "browser",
         }
     }
 }
@@ -144,6 +148,8 @@ const WIN_RUST_GDB: &str =
 const WIN_NETWORK_ROOTS: &str = "projects on network paths (\\\\server\\share) or inside WSL (\\\\wsl$) are not supported on Windows: \
      clone the repository to a local drive, or run Workbench inside WSL for them";
 const WIN_SERVICES: &str = "the Services tool window is experimental on Windows: it has not been tested with Docker Desktop yet";
+const WIN_BROWSER: &str = "Workbench's browser tabs are not supported on Windows yet: the browser is driven over a pipe Workbench hands it \
+     at start, and Chrome on Windows encrypts its sign-ins for its own program only; open pages in your own browser instead";
 const WIN_SELF_UPDATE: &str = "Workbench does not install updates by itself on Windows yet: download the new release's zip, unpack it and \
      run its install.ps1, then restart Workbench";
 
@@ -158,6 +164,7 @@ fn support_on(os: &str, f: Feature) -> Support {
         ("windows", NetworkRoots) => Support::Unsupported(WIN_NETWORK_ROOTS),
         ("windows", Services) => Support::Experimental(WIN_SERVICES),
         ("windows", SelfUpdate) => Support::Unsupported(WIN_SELF_UPDATE),
+        ("windows", Browser) => Support::Unsupported(WIN_BROWSER),
         _ => Support::Supported,
     }
 }
@@ -185,7 +192,7 @@ mod tests {
             .filter(|f| matches!(support_on("windows", *f), Support::Unsupported(_)))
             .map(Feature::key)
             .collect();
-        assert_eq!(unsupported, ["devcontainer", "desktopNotifications", "gdbAttach", "rustGdbPrettyPrinters", "networkRoots", "selfUpdate"]);
+        assert_eq!(unsupported, ["devcontainer", "desktopNotifications", "gdbAttach", "rustGdbPrettyPrinters", "networkRoots", "selfUpdate", "browser"]);
         assert!(matches!(support_on("windows", Feature::Services), Support::Experimental(n) if n.contains("experimental")));
         // Each reason says what does not work on Windows, in one line.
         for f in Feature::ALL {
@@ -233,7 +240,7 @@ mod tests {
     #[test]
     fn this_windows_build_reports_them() {
         assert_eq!(os(), "windows");
-        assert_eq!(unsupported_all().len(), 6);
+        assert_eq!(unsupported_all().len(), 7);
         assert_eq!(experimental_all().keys().copied().collect::<Vec<_>>(), ["services"]);
         let e = require(Feature::Devcontainer).unwrap_err();
         assert_eq!((e.status.as_u16(), e.code, e.feature), (501, "unsupported_platform", Some("devcontainer")));

@@ -5,7 +5,9 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { ExternalLink, Monitor, Play, RotateCw, ShieldCheck, Smartphone, Tablet } from 'lucide-react'
+import { ExternalLink, Globe, Monitor, Play, RotateCw, ShieldCheck, Smartphone, Tablet } from 'lucide-react'
+import { FEATURES, unsupportedReason } from '@/api/health'
+import { openPanel } from '@/shell/actions'
 import type { PanelProps } from '@/shell/types'
 import { Button, EmptyState, ErrorBox, IconButton, Input, Loading, Spinner } from '@/ui'
 import { openExternal, proxyUrl, startRun, useEnvs, useRuns } from './api'
@@ -75,6 +77,12 @@ export function AppPanel({ params, setParams, visible }: PanelProps<AppPanelPara
     setParams({ ...params, url: u })
     setNonce((n) => n + 1)
   }
+
+  // Workbench's browser runs on the server's machine: it shows any site, and that machine's
+  // loopback dev servers from every device.
+  const browserHere = unsupportedReason(FEATURES.browser) === null
+  const isWeb = !!parsed && /^https?:$/.test(parsed.protocol)
+  const openInBrowser = () => openPanel({ kind: 'browser', title: parsed?.host ?? url, params: { url, projectId } })
 
   let body: ReactNode
   if (!parsed || !/^https?:$/.test(parsed.protocol)) {
@@ -154,11 +162,21 @@ export function AppPanel({ params, setParams, visible }: PanelProps<AppPanelPara
             <IconButton key={d} size="small" icon={DEVICE_ICON[d]} label={DEVICES[d].label} active={device === d} onClick={() => setDevice(d)} />
           ))}
         </div>
+        {browserHere && isWeb && (
+          <IconButton size="small" icon={Globe} label="Open in Workbench’s browser (sites that refuse frames work there)" onClick={openInBrowser} />
+        )}
         <IconButton size="small" icon={ExternalLink} label="Open in browser" onClick={() => openExternal(url)} />
       </div>
       {pageIsRemote && targetIsLoopback && (
-        <div className="wb-apps-banner wb-small">
-          This preview points at <code>{parsed?.host}</code> on the Workbench machine; it only loads when this device can reach it.
+        <div className="wb-apps-banner wb-small wb-row">
+          <span className="wb-grow">
+            This preview points at <code>{parsed?.host}</code> on the Workbench machine; it only loads when this device can reach it.
+          </span>
+          {browserHere && (
+            <Button size="small" icon={Globe} onClick={openInBrowser}>
+              Open in Workbench’s browser
+            </Button>
+          )}
         </div>
       )}
       <div className="wb-apps-body">{body}</div>

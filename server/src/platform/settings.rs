@@ -324,7 +324,7 @@ pub async fn apply_config(
 /// Apply a structured change: `patch` maps top-level keys to new values.
 /// Object sections are merged field by field; `secrets` and `extra_roots` are replaced.
 pub fn patched(current: &GlobalConfig, patch: &Map<String, Value>) -> ApiResult<GlobalConfig> {
-    const KEYS: &[&str] = &["server", "projects", "agents", "gitlab", "github", "atlassian", "notify", "push", "update", "avatar", "extra_roots", "secrets"];
+    const KEYS: &[&str] = &["server", "projects", "agents", "gitlab", "github", "atlassian", "notify", "push", "update", "avatar", "browser", "extra_roots", "secrets"];
     let mut v = serde_json::to_value(current)?;
     let obj = v.as_object_mut().ok_or_else(|| ApiError::internal("config is not an object"))?;
     for (k, val) in patch {
@@ -349,6 +349,19 @@ pub fn patched(current: &GlobalConfig, patch: &Map<String, Value>) -> ApiResult<
             return Err(ApiError::bad_request(
                 "avatar.sessions must be \"asked\" (a session has an avatar when you gave it one) or \"any\" (whenever it asks for one)",
             ));
+        }
+    }
+    // Whose sign-ins the browser has is one of two words, said by name here too.
+    if let Some(signins) = obj.get("browser").and_then(|b| b.get("signins")).filter(|s| !s.is_null()) {
+        if !matches!(signins.as_str(), Some("own" | "chrome")) {
+            return Err(ApiError::bad_request(
+                "browser.signins must be \"own\" (Workbench's own profile) or \"chrome\" (a copy of your Chrome profile's sign-ins)",
+            ));
+        }
+    }
+    if let Some(profile) = obj.get("browser").and_then(|b| b.get("chrome_profile")).and_then(Value::as_str) {
+        if !crate::browser::chrome::valid_profile_dir(profile) {
+            return Err(ApiError::bad_request(format!("browser.chrome_profile {profile:?} is not a Chrome profile folder name")));
         }
     }
     serde_json::from_value(v).map_err(|e| ApiError::bad_request(format!("invalid settings: {e}")))

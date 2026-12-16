@@ -21,6 +21,7 @@ Use them for what needs Workbench's window, services or credentials. Do plain fi
 | | Show a change | `workbench_show_diff` (`path`: uncommitted changes; `sha`: a commit; both: that file in that commit) |
 | | Hand over a commit message | `workbench_set_commit_message` (`message`); the user reviews and commits |
 | | Show a running app or a web page | `workbench_open_url` (`url`) |
+| | Open a web page to read or use it (any site; the user watches) | `browser_open`, then `browser_read` and `browser_act` by element number |
 | | Interrupt the user (see Etiquette) | `workbench_notify` (`message`, `level`) |
 | | Say the short version or ask a decision, when a `[Workbench avatar]` brief told you of a live avatar (every session lists these tools, avatar or not) | `avatar_status` first, then `avatar_say` and `avatar_ask`; `avatar_design` and `avatar_act` for its look and gestures (`workbench-avatar`) |
 | Project and sessions | Know the projects, repositories and connected services | `workbench_projects` |
@@ -75,7 +76,8 @@ Use them for what needs Workbench's window, services or credentials. Do plain fi
 
 ## Mistakes to avoid
 
-- Using `workbench_open_file` or `workbench_open_url` to read something: they show it to the user and return nothing.
+- Using `workbench_open_file` or `workbench_open_url` to read something: they show it to the user and return nothing. To read a web page, `browser_open` it and `browser_read` it.
+- Acting in Workbench's browser beyond what the user asked: it may be signed in to their accounts.
 - Passing a `#iid` or run number as `pipelineId` or `runId`: use the `id` the list prints.
 - Forgetting `repo` in a multi-repository project: the call silently uses the default repository.
 - Using a GitLab tool on a GitHub project, or the reverse: `workbench_projects` shows which of `gitlab` and `github` is set. States differ: GitLab `opened`, GitHub `open`.

@@ -162,6 +162,7 @@ pub fn all_tools() -> Vec<McpTool> {
     v.extend(crate::debug::mcp_tools());
     v.extend(crate::data::mcp_tools());
     v.extend(crate::avatar::mcp_tools());
+    v.extend(crate::browser::mcp_tools());
     v.extend(crate::platform::mcp_tools());
     v
 }

@@ -62,6 +62,8 @@ describe('panelIdFor', () => {
     expect(panelIdFor('editor', { projectId: 'shop', path: 'src/main.rs', line: 3 })).toBe('editor:shop:src/main.rs')
     expect(panelIdFor('editor', { projectId: null, path: '/tmp/x.png' })).toBe('editor::/tmp/x.png')
     expect(panelIdFor('terminal', { terminalId: 't1' })).toBe('terminal:t1')
+    expect(panelIdFor('browser', { tabId: 'b12', url: 'https://x.y/', projectId: 'shop' })).toBe('browser:b12')
+    expect(panelIdFor('browser', { url: 'https://x.y/' })).toBe('browser:new:https://x.y/')
     expect(panelIdFor('diff', { projectId: 'p', path: 'a.rs', mode: 'working' })).toBe('diff:p:working::a.rs')
     expect(panelIdFor('diff', { projectId: 'p', path: 'a.rs', mode: 'commit', sha: 'abc' })).toBe('diff:p:commit:abc:a.rs')
     expect(panelIdFor('diff', { projectId: 'p', path: 'a.rs', mode: 'compare', base: 'main', head: 'dev' })).toBe(

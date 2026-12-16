@@ -21,7 +21,7 @@ use crate::error::ApiError;
 use crate::events::EventBus;
 use crate::projects::{Project, ProjectRegistry};
 use crate::secrets::{Secret, SecretStore};
-use crate::{apps, atlassian, auth, avatar, data, db, debug, devcontainer, events, files, git, github, gitlab, lsp, platform, projects, skills, spa, terminals, util, workspace};
+use crate::{apps, atlassian, auth, avatar, browser, data, db, debug, devcontainer, events, files, git, github, gitlab, lsp, platform, projects, skills, spa, terminals, util, workspace};
 
 #[derive(Clone)]
 pub struct AppState(Arc<Inner>);
@@ -64,6 +64,7 @@ pub struct Inner {
     pub data: data::DataState,
     pub skills: skills::SkillsState,
     pub avatar: avatar::AvatarState,
+    pub browser: browser::BrowserState,
 }
 
 impl AppState {
@@ -101,6 +102,7 @@ impl AppState {
             data: data::DataState::default(),
             skills: skills::SkillsState::default(),
             avatar: avatar::AvatarState::default(),
+            browser: browser::BrowserState::default(),
         }));
         state.projects.reload(&state).await;
         Ok(state)
@@ -218,6 +220,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(data::router())
         .merge(skills::router())
         .merge(avatar::router())
+        .merge(browser::router())
         .merge(platform::router());
 
     let router = Router::new()
@@ -250,6 +253,7 @@ pub async fn start_background(state: &AppState) {
     debug::start(state).await;
     db::start(state).await;
     data::start(state).await;
+    browser::start(state).await;
     platform::start(state).await;
 }
 
@@ -261,6 +265,7 @@ pub async fn shutdown(state: &AppState) {
     devcontainer::shutdown(state).await;
     db::shutdown(state).await;
     data::shutdown(state).await;
+    browser::shutdown(state).await;
     // Before the terminals stop: calls that wait for the user's answer return.
     avatar::shutdown(state).await;
     terminals::shutdown(state).await;
@@ -357,7 +362,7 @@ mod tests {
             assert_eq!((&v["unsupported"], &v["experimental"]), (&serde_json::json!({}), &serde_json::json!({})), "{v}");
         }
         if cfg!(windows) {
-            for key in ["devcontainer", "desktopNotifications", "gdbAttach", "rustGdbPrettyPrinters", "networkRoots", "selfUpdate"] {
+            for key in ["devcontainer", "desktopNotifications", "gdbAttach", "rustGdbPrettyPrinters", "networkRoots", "selfUpdate", "browser"] {
                 assert!(v["unsupported"][key].as_str().is_some_and(|why| why.contains("Windows")), "{key}: {v}");
             }
             assert!(v["experimental"]["services"].is_string(), "{v}");

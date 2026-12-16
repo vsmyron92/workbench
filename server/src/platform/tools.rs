@@ -49,7 +49,9 @@ pub fn platform_tools() -> Vec<McpTool> {
         mcp::tool(
             "workbench_open_url",
             "Open a web page (e.g. the local dev server, a staging or production URL, a CI page) in a Workbench \
-             app panel next to this session, so the user can look at it without leaving Workbench.",
+             app panel next to this session, so the user can look at it without leaving Workbench. A site that refuses \
+             to be shown in a frame (GitHub, GitLab, Google…) opens in Workbench's browser instead. To read a page or \
+             use it (click, type), open it with browser_open.",
             json!({
                 "type": "object",
                 "properties": {
@@ -182,6 +184,24 @@ async fn open_url(state: AppState, ctx: McpCtx, args: Value) -> Result<ToolOutpu
     let raw = str_arg(&args, "url").ok_or_else(|| ApiError::bad_request("url is required"))?;
     let url = validate_url(raw).map_err(ApiError::bad_request)?;
     let title = str_arg(&args, "title").map(|t| super::truncate_chars(t, 80));
+    // The app panel frames the page: a site that refuses frames shows nothing there, so it
+    // opens in Workbench's browser. Loopback dev servers stay framed (live reload, devtools).
+    let loopback = reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).is_some_and(|h| {
+        h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) || h == "[::1]"
+    });
+    if !loopback && crate::browser::available(&state) && crate::browser::refuses_frames(&state, &url).await {
+        let opened_by = match &ctx.terminal_id {
+            Some(t) => crate::browser::OpenedBy::Agent { terminal_id: t.clone(), title: crate::browser::session_title(&state, Some(t)) },
+            None => crate::browser::OpenedBy::User,
+        };
+        if let Ok(tab) = state.browser.open(&state, &url, ctx.project_id.clone(), opened_by).await {
+            crate::browser::ui_open(&state, &tab);
+            return Ok(ToolOutput::Text(format!(
+                "{url} does not allow being shown in a frame, so it opened in Workbench's browser as page {}; browser_read and browser_act work on it.",
+                tab.id
+            )));
+        }
+    }
     state.events.ui_open("app", json!({ "projectId": ctx.project_id, "url": url }), title.as_deref());
     Ok(ToolOutput::Text(format!("Opened {url} in Workbench.")))
 }

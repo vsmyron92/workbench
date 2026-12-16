@@ -49,6 +49,9 @@ pub struct GlobalConfig {
     /// Avatars of agent sessions: whether sessions may have one, and which.
     #[serde(skip_serializing_if = "is_default")]
     pub avatar: crate::avatar::AvatarConfig,
+    /// Workbench's browser: whether it runs, whose sign-ins it has, which program.
+    #[serde(skip_serializing_if = "is_default")]
+    pub browser: crate::browser::BrowserConfig,
     /// Directories outside any project that the editor may open read-only
     /// (Claude scratchpads, `~/.claude`). Project roots are always allowed.
     pub extra_roots: Vec<String>,

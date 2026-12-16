@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.26.0 - 2026-12-16
+
+Web pages as tabs of Workbench, for you and for agents: Workbench's own browser, a Chrome on the Workbench
+machine, draws each page live in a tab. See `docs/browser.md`.
+
+- **Every site works,** also those that refuse to be shown in an app preview (GitHub, GitLab, Google, MDN), and
+  the Workbench machine's dev servers from every device. Ctrl+K → *Open Web Page…*, or the globe of an app
+  preview. Mouse, wheel, keys, copy and paste, back, forward, reload, and the page's own dialogs.
+- **Agents open, read and use pages** (`browser_open`, `browser_read`, `browser_act`, `browser_screenshot`,
+  `browser_navigate`, `browser_tabs`, `browser_close`): a page reads as text with its links, buttons and fields
+  numbered, and the agent clicks and types by those numbers while you watch; the toolbar names the agent and its
+  last step, and you take over by clicking into the page. `workbench_open_url` opens a site that refuses frames
+  there too.
+- **On the phone,** the **Web** tab lists the open pages to switch to, close or open, and shows one with its
+  address row; tap to click, drag to scroll, and a keyboard button with Esc, Tab, arrows, Backspace and Enter.
+- **Sign-ins:** the browser's own profile, or a copy of your Chrome profile's sign-ins taken at each start
+  (Settings → Browser, or the banner over a page). Agents use the same sign-ins.
+- Pages never reach Workbench itself; Chrome is driven over a pipe, never a debugging port. Not on Windows.
+
 ## 0.25.0 - 2026-12-14
 
 Agent sessions message each other whatever CLI and account they run on: Claude Code on any of your accounts or

@@ -20,6 +20,7 @@ mod util;
 mod apps;
 mod atlassian;
 mod avatar;
+mod browser;
 mod data;
 mod db;
 mod debug;
