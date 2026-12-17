@@ -28,6 +28,7 @@
 // equivalent of, so the launch and what only it uses compile but are not reached.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+pub mod autofill;
 pub mod cdp;
 pub mod chrome;
 mod keys;
@@ -88,6 +89,25 @@ pub struct BrowserConfig {
     /// sign-ins that Chrome's own choice cannot decrypt. Default: Chrome's choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password_store: Option<String>,
+    /// `true`: pages can be filled with the saved logins and addresses of the user's Chrome
+    /// profile (`chrome_profile`), read from it each time a page is filled. Default `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autofill: Option<bool>,
+    /// Whether agents may fill them (`browser_fill`): `ask` the user each time (default),
+    /// `always`, or `never`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_autofill: Option<AgentFill>,
+}
+
+/// `[browser] agent_autofill`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentFill {
+    /// The user allows each fill in the page, and chooses which login or address.
+    #[default]
+    Ask,
+    Always,
+    Never,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +342,8 @@ impl BrowserState {
             "signins": cfg.signins,
             "chromeProfile": cfg.chrome_profile.clone().or(last),
             "passwordStore": cfg.password_store,
+            "autofill": cfg.autofill == Some(true),
+            "agentAutofill": cfg.agent_autofill.unwrap_or_default(),
             "program": cfg.program,
             "browsers": installed,
             "profileSource": source.map(|s| s.name),
@@ -672,10 +694,11 @@ pub fn available(state: &AppState) -> bool {
 pub fn ui_open(state: &AppState, tab: &Tab) {
     let info = tab.info();
     let title = if info.title.is_empty() { info.url.clone() } else { info.title.clone() };
+    // `asks`: an agent's request to fill the page waits for the user (a phone says so).
     state.events.ui_open_id(
         "browser",
         &format!("browser:{}", tab.id),
-        json!({ "tabId": tab.id, "projectId": tab.project_id, "url": info.url }),
+        json!({ "tabId": tab.id, "projectId": tab.project_id, "url": info.url, "asks": info.ask.as_ref().map(|a| a.kind) }),
         Some(&crate::platform::truncate_chars(&title, 80)),
     );
 }

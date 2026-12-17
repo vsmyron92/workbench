@@ -14,7 +14,9 @@
 // * wheel: local scrollback on the normal buffer even when the program reports the
 //   mouse, pass-through on the alternate buffer;
 // * Ctrl+C copies when there is a selection, otherwise sends ^C; pastes go through the
-//   DOM paste event (images are uploaded and their path inserted).
+//   DOM paste event (images are uploaded and their path inserted);
+// * a phone selects in its select mode (`text()`, entered by a long press): xterm selects
+//   with a mouse only.
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
@@ -29,11 +31,12 @@ import { ArrowDown, ArrowUp, Maximize2, Unplug, X } from 'lucide-react'
 import { toast, toastError } from '@/shell/actions'
 import { useUi } from '@/state/store'
 import { cssVar, xtermTheme } from '@/theme/palette'
-import { IconButton, Input } from '@/ui'
+import { copyText as copyToClipboard, IconButton, Input } from '@/ui'
 import { terminalsApi } from './api'
 import { osc52WriteAllowed, validSize, wheelDecision, wheelLines } from './lib/protocol'
 import { quotePath } from './lib/sessions'
 import { TermSocket, type SocketStatus } from './lib/termSocket'
+import { bufferText, type TermText } from './lib/termText'
 import { attachTouchScroll } from './lib/touchScroll'
 import { markVisible } from './store'
 
@@ -46,6 +49,15 @@ export interface TerminalViewHandle {
   openSearch(): void
   /** The user is acting on this view (e.g. the phone's keys bar): take the PTY size. */
   claim(): void
+  /** The text of the terminal, for the phone's select mode. */
+  text(): TerminalText | null
+}
+
+export interface TerminalText extends TermText {
+  /** The terminal's font size, row height and width of its rows (CSS px), to lay the text out as it shows. */
+  fontSize: number
+  rowHeight: number
+  width: number
 }
 
 interface Props {
@@ -56,6 +68,8 @@ interface Props {
   autoFocus?: boolean
   /** Phone layout: touch scrolling, smaller font. */
   mobile?: boolean
+  /** Phone layout: a finger held still on the terminal (client coordinates). */
+  onLongPress?: (x: number, y: number) => void
 }
 
 const MAX_ATTACH = 25 * 1024 * 1024
@@ -71,11 +85,7 @@ function openExternal(uri: string) {
 }
 
 async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text)
-  } catch {
-    toast('warning', 'Copy needs a secure context (HTTPS or localhost)')
-  }
+  if (!(await copyToClipboard(text))) toast('warning', 'This browser did not let Workbench copy')
 }
 
 /**
@@ -98,7 +108,7 @@ function clipboardProvider(focused: () => boolean): IClipboardProvider {
   }
 }
 
-export const TerminalView = forwardRef<TerminalViewHandle, Props>(function TerminalView({ terminalId, visible, autoFocus, mobile }, ref) {
+export const TerminalView = forwardRef<TerminalViewHandle, Props>(function TerminalView({ terminalId, visible, autoFocus, mobile, onLongPress }, ref) {
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -106,6 +116,8 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
   const searchRef = useRef<SearchAddon | null>(null)
   const visibleRef = useRef(visible)
   visibleRef.current = visible
+  const longPressRef = useRef(onLongPress)
+  longPressRef.current = onLongPress
   const fontSize = useUi((s) => s.prefs.terminalFontSize)
   const theme = useUi((s) => s.prefs.theme)
   const [status, setStatus] = useState<SocketStatus>('connecting')
@@ -335,7 +347,10 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
       void uploadImages(files)
     }
     host.addEventListener('paste', onPaste, true)
-    const detachTouch = mobile ? attachTouchScroll(term, host) : () => {}
+    const detachTouch = mobile ? attachTouchScroll(term, host, { onLongPress: (x, y) => longPressRef.current?.(x, y) }) : () => {}
+    // A long press is select mode, not the browser's menu.
+    const noMenu = (e: Event) => e.preventDefault()
+    if (mobile) host.addEventListener('contextmenu', noMenu)
 
     // While another view has the size, keep rendering at it (the user takes it back by
     // clicking or typing here); otherwise follow the layout.
@@ -353,6 +368,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
       host.removeEventListener('pointerdown', onPointer, true)
       host.removeEventListener('focusin', onPointer)
       host.removeEventListener('paste', onPaste, true)
+      host.removeEventListener('contextmenu', noMenu)
       detachTouch()
       ro.disconnect()
       d1.dispose()
@@ -399,6 +415,16 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
       focus: () => termRef.current?.focus(),
       openSearch: () => setSearchOpen(true),
       claim,
+      text: () => {
+        const t = termRef.current
+        if (!t) return null
+        const fontSize = t.options.fontSize ?? 12
+        const screen = hostRef.current?.querySelector('.xterm-screen')
+        const rowHeight = (screen?.clientHeight ?? 0) / t.rows || Math.round(fontSize * 1.1)
+        // The exact width, and a pixel to spare (less than a character): clientWidth rounds down a column.
+        const width = screen ? screen.getBoundingClientRect().width + 1 : 0
+        return { ...bufferText(t.buffer.active), fontSize, rowHeight, width }
+      },
     }),
     [claim],
   )

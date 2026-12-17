@@ -296,3 +296,41 @@
   font-size: var(--fs-sm);
   flex: none;
 }
+
+/* Filling from Chrome: the search of saved logins, and an agent's request over the page. */
+.wb-browser-logins {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 320px;
+  overflow: auto;
+  margin-top: 8px;
+}
+.wb-browser-login {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+.wb-browser-login:hover,
+.wb-browser-login:focus-visible {
+  background: var(--bg-hover);
+}
+.wb-browser-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wb-browser-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  cursor: pointer;
+}

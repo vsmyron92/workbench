@@ -343,7 +343,9 @@ export function useDraft<T>(saved: T | undefined, normalize: (v: T) => unknown =
   useEffect(() => {
     if (saved === undefined) return
     const eq = (a: T, b: T) => JSON.stringify(norm.current(a)) === JSON.stringify(norm.current(b))
-    setDraft((d) => (d === null || base.current === undefined || eq(d, base.current) ? saved : d))
+    // The value before this one: React may run the updater after `base` moved on.
+    const prev = base.current
+    setDraft((d) => (d === null || prev === undefined || eq(d, prev) ? saved : d))
     base.current = saved
   }, [saved])
   const dirty = draft !== null && saved !== undefined && JSON.stringify(normalize(draft)) !== JSON.stringify(normalize(saved))

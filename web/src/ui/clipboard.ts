@@ -13,12 +13,16 @@ export async function copyText(text: string): Promise<boolean> {
   } catch {
     /* fall through */
   }
+  const back = document.activeElement as HTMLElement | null | undefined
   const ta = document.createElement('textarea')
   ta.value = text
+  // Read-only: a phone opens no keyboard for it. iOS selects only with an explicit range.
+  ta.readOnly = true
   ta.style.position = 'fixed'
   ta.style.opacity = '0'
   document.body.appendChild(ta)
   ta.select()
+  ta.setSelectionRange?.(0, text.length)
   let ok = false
   try {
     ok = document.execCommand('copy')
@@ -26,5 +30,6 @@ export async function copyText(text: string): Promise<boolean> {
     ok = false
   }
   ta.remove()
+  back?.focus?.({ preventScroll: true })
   return ok
 }

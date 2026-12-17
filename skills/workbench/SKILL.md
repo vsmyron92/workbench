@@ -22,6 +22,7 @@ Use them for what needs Workbench's window, services or credentials. Do plain fi
 | | Hand over a commit message | `workbench_set_commit_message` (`message`); the user reviews and commits |
 | | Show a running app or a web page | `workbench_open_url` (`url`) |
 | | Open a web page to read or use it (any site; the user watches) | `browser_open`, then `browser_read` and `browser_act` by element number |
+| | Sign in to a site, or fill in an address, with what the user saved in their Chrome | `browser_fill` (`tab`, `what`: `login` or `address`); the user chooses and allows it, and you never see the password |
 | | Interrupt the user (see Etiquette) | `workbench_notify` (`message`, `level`) |
 | | Say the short version or ask a decision, when a `[Workbench avatar]` brief told you of a live avatar (every session lists these tools, avatar or not) | `avatar_status` first, then `avatar_say` and `avatar_ask`; `avatar_design` and `avatar_act` for its look and gestures (`workbench-avatar`) |
 | Project and sessions | Know the projects, repositories and connected services | `workbench_projects` |
@@ -78,6 +79,7 @@ Use them for what needs Workbench's window, services or credentials. Do plain fi
 
 - Using `workbench_open_file` or `workbench_open_url` to read something: they show it to the user and return nothing. To read a web page, `browser_open` it and `browser_read` it.
 - Acting in Workbench's browser beyond what the user asked: it may be signed in to their accounts.
+- Asking the user for a password, or typing one with `browser_act`: use `browser_fill`. When they refuse it, do not ask again unless they say so.
 - Passing a `#iid` or run number as `pipelineId` or `runId`: use the `id` the list prints.
 - Forgetting `repo` in a multi-repository project: the call silently uses the default repository.
 - Using a GitLab tool on a GitHub project, or the reverse: `workbench_projects` shows which of `gitlab` and `github` is set. States differ: GitLab `opened`, GitHub `open`.

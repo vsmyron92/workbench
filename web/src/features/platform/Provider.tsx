@@ -42,7 +42,8 @@ export function handleUiOpen(d: UiOpen) {
   if (!getDockApi()) {
     // Phone layout: a page of Workbench's browser is offered in the Web tab.
     if (kind === 'browser') {
-      toast('info', `An agent opened ${title ?? 'a web page'}`, {
+      const asks = typeof params.asks === 'string' ? params.asks : null
+      toast(asks ? 'warning' : 'info', asks ? `An agent asks to fill a saved ${asks} on ${title ?? 'a web page'}` : `An agent opened ${title ?? 'a web page'}`, {
         action: { label: 'Open', run: () => openPanel({ kind, id: d.id || panelIdFor(kind, params), title, params }) },
       })
       return

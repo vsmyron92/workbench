@@ -9,12 +9,18 @@
 //! as one binary message (JPEG). It takes `{t: "view", width, height, dpr, mobile}`,
 //! `{t: "mouse" | "key" | "text", …}` (see `tab::Input`), `{t: "nav", action, url?}`,
 //! `{t: "copy"}` and `{t: "dialog", accept, text?}`.
+//!
+//! Filling from Chrome (`autofill`): `GET …/tabs/{id}/fill` is the page's key menu (the logins
+//! saved for its site and the addresses, ids and labels only), `GET /api/browser/logins?q=`
+//! searches every saved login, `POST …/tabs/{id}/fill {login | address, origin?}` fills one in, and
+//! `{ask, login | address}` or `{ask, deny: true}` answers an agent's request. Passwords never
+//! come here: the server decrypts one and puts it into the page itself.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -22,6 +28,7 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::autofill::{self, Pick};
 use super::tab::{Input, Tab, TabInfo, View};
 use super::{OpenedBy, check_url};
 use crate::app::AppState;
@@ -38,6 +45,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/browser/tabs/{id}", get(one).delete(close))
         .route("/api/browser/tabs/{id}/navigate", post(navigate))
         .route("/api/browser/tabs/{id}/ws", get(ws))
+        .route("/api/browser/tabs/{id}/fill", get(fill_menu).post(fill))
+        .route("/api/browser/logins", get(logins))
+        .route("/api/browser/autofill", get(autofill_summary))
 }
 
 fn devices_only(caller: &Option<Extension<Caller>>) -> ApiResult<()> {
@@ -124,6 +134,67 @@ pub async fn nav(state: &AppState, tab: &Tab, url: Option<&str>, action: Option<
         (None, Some(a)) => tab.nav(a).await.map_err(ApiError::bad_request),
         (None, None) => Err(ApiError::bad_request("give url or action (back, forward, reload, stop)")),
     }
+}
+
+// ---------------------------------------------------------------- filling from Chrome
+
+async fn fill_menu(State(state): State<AppState>, Path(id): Path<String>, caller: Option<Extension<Caller>>) -> ApiResult<Json<Value>> {
+    devices_only(&caller)?;
+    let tab = tab_or_404(&state, &id)?;
+    Ok(Json(autofill::menu(&state, &tab).await))
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn logins(State(state): State<AppState>, caller: Option<Extension<Caller>>, Query(q): Query<LoginQuery>) -> ApiResult<Json<Value>> {
+    devices_only(&caller)?;
+    Ok(Json(json!({ "logins": autofill::search(&state, &q.q).await? })))
+}
+
+async fn autofill_summary(State(state): State<AppState>, caller: Option<Extension<Caller>>) -> ApiResult<Json<Value>> {
+    devices_only(&caller)?;
+    Ok(Json(autofill::summary(&state).await))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FillBody {
+    #[serde(default)]
+    login: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+    /// The page's origin the user chose for: nothing is filled if the page is elsewhere now.
+    #[serde(default)]
+    origin: Option<String>,
+    /// An agent's request (`FillAsk::id`) this answers.
+    #[serde(default)]
+    ask: Option<String>,
+    #[serde(default)]
+    deny: bool,
+}
+
+async fn fill(State(state): State<AppState>, Path(id): Path<String>, caller: Option<Extension<Caller>>, Json(b): Json<FillBody>) -> ApiResult<Json<Value>> {
+    devices_only(&caller)?;
+    let tab = tab_or_404(&state, &id)?;
+    tab.touch();
+    let pick = match (&b.login, &b.address) {
+        (Some(l), None) => Some(Pick::Login(l.clone())),
+        (None, Some(a)) => Some(Pick::Address(a.clone())),
+        (None, None) => None,
+        _ => return Err(ApiError::bad_request("give login or address, not both")),
+    };
+    if let Some(ask_id) = &b.ask {
+        let message = autofill::answer(&state, &tab, ask_id, pick, b.deny).await?;
+        return Ok(Json(json!({ "ok": true, "message": message })));
+    }
+    let pick = pick.ok_or_else(|| ApiError::bad_request("give login or address"))?;
+    let here = autofill::origin_of(&tab.info().url).ok_or_else(|| ApiError::bad_request("the page is not a web page"))?;
+    let origin = b.origin.unwrap_or_else(|| here.clone());
+    Ok(Json(json!({ "message": autofill::fill(&state, &tab, &origin, &pick).await? })))
 }
 
 // ---------------------------------------------------------------- the panel's socket

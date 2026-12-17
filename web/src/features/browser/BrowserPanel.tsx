@@ -5,11 +5,12 @@
 // agent or the page closed closes too.
 
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, Bot, ExternalLink, Globe, RotateCw, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Bot, ExternalLink, Globe, KeyRound, RotateCw, X } from 'lucide-react'
 import type { PanelProps } from '@/shell/types'
 import { openPanel, toastError } from '@/shell/actions'
 import { Button, EmptyState, IconButton, Input, Spinner } from '@/ui'
 import { afterClose, agentChip, isWebUrl, openedByText, shortUrl, tabTitle } from './logic'
+import { openFillMenu } from './FillMenu'
 import { PageView, type PageViewHandle } from './PageView'
 import { SigninsBanner } from './SigninsBanner'
 import { navigate, openTab, useBrowser, useTab } from './store'
@@ -178,6 +179,12 @@ function Toolbar({ tab, nav, urlInput }: { tab: BrowserTab | null; nav: (to: { u
           {opener}
         </span>
       )}
+      <IconButton
+        icon={KeyRound}
+        label="Fill in a saved login or address"
+        disabled={!tab || !isWebUrl(tab.url)}
+        onClick={(e) => tab && void openFillMenu(e.currentTarget, tab.id)}
+      />
       <IconButton
         icon={ExternalLink}
         label="Open in your own browser"

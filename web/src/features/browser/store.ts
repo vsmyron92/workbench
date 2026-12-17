@@ -4,7 +4,7 @@
 import { create } from 'zustand'
 import { api } from '@/api/client'
 import { subscribe } from '@/api/events'
-import type { BrowserTab, CloseReason, NavAction } from './types'
+import type { BrowserTab, CloseReason, FillMenu, NavAction, SavedLogin } from './types'
 
 interface BrowserStore {
   tabs: BrowserTab[]
@@ -93,4 +93,31 @@ export async function navigate(id: string, to: { url: string } | { action: NavAc
   const tab = await api.post<BrowserTab>(`/api/browser/tabs/${encodeURIComponent(id)}/navigate`, to)
   upsertTab(tab)
   return tab
+}
+
+// ---------------------------------------------------------------- filling from Chrome
+
+/** What the page's key menu offers (ids and labels: never a password). */
+export function getFillMenu(tabId: string): Promise<FillMenu> {
+  return api.get<FillMenu>(`/api/browser/tabs/${encodeURIComponent(tabId)}/fill`)
+}
+
+/** Every saved login whose site or username holds `q` (at most 50). */
+export async function searchLogins(q: string): Promise<SavedLogin[]> {
+  return (await api.get<{ logins: SavedLogin[] }>(`/api/browser/logins?q=${encodeURIComponent(q)}`)).logins
+}
+
+export interface FillBody {
+  login?: string
+  address?: string
+  /** The page's origin the choice was made for: nothing is filled if it is elsewhere now. */
+  origin?: string | null
+  /** Answers an agent's request. */
+  ask?: string
+  deny?: boolean
+}
+
+/** Fill a saved login or address into the page (the server decrypts and fills it). */
+export function fillPage(tabId: string, body: FillBody): Promise<{ ok?: boolean; message?: string | null }> {
+  return api.post(`/api/browser/tabs/${encodeURIComponent(tabId)}/fill`, body)
 }

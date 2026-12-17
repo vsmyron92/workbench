@@ -11,8 +11,9 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
+use super::autofill::{Answer, FillAsk};
 use super::cdp::{Cdp, Event};
 use super::keys;
 
@@ -71,6 +72,8 @@ pub struct TabState {
     pub active_at: i64,
     /// What Chrome answered to the last navigation that failed (`net::ERR_NAME_NOT_RESOLVED`).
     pub error: Option<String>,
+    /// An agent's request to fill the page from Chrome, waiting for the user.
+    pub ask: Option<FillAsk>,
 }
 
 /// What the UI and the tools see of a page.
@@ -91,6 +94,7 @@ pub struct TabInfo {
     pub crashed: bool,
     pub error: Option<String>,
     pub viewers: usize,
+    pub ask: Option<FillAsk>,
 }
 
 /// A screencast picture: JPEG, of a viewport `width`×`height` CSS pixels.
@@ -198,6 +202,8 @@ pub struct Tab {
     input: mpsc::UnboundedSender<Input>,
     pub closed: AtomicBool,
     last_frame: Mutex<std::time::Instant>,
+    /// Where the user's answer to `st.ask` goes.
+    asking: Mutex<Option<(String, oneshot::Sender<Answer>)>>,
 }
 
 impl Tab {
@@ -234,6 +240,7 @@ impl Tab {
             input: input_tx,
             closed: AtomicBool::new(false),
             last_frame: Mutex::new(std::time::Instant::now()),
+            asking: Mutex::new(None),
         });
         let s = Some(session.as_str());
         cdp.call("Page.enable", json!({}), s).await?;
@@ -266,6 +273,7 @@ impl Tab {
             crashed: st.crashed,
             error: st.error.clone(),
             viewers: self.viewers.load(Ordering::Relaxed),
+            ask: st.ask.clone(),
         }
     }
 
@@ -556,6 +564,87 @@ impl Tab {
         }
     }
 
+    // ------------------------------------------------------------------ filling from Chrome
+
+    /// Show an agent's request to fill the page; the receiver gets the user's answer. One at a
+    /// time.
+    pub fn begin_ask(&self, ask: FillAsk) -> Result<oneshot::Receiver<Answer>, String> {
+        let mut asking = self.asking.lock();
+        if asking.is_some() {
+            return Err("another request to fill this page is waiting for the user".into());
+        }
+        let (tx, rx) = oneshot::channel();
+        *asking = Some((ask.id.clone(), tx));
+        drop(asking);
+        self.update(|st| {
+            st.ask = Some(ask);
+            true
+        });
+        Ok(rx)
+    }
+
+    /// The request `id` and where its answer goes, taken off the page.
+    pub fn take_ask(&self, id: &str) -> Option<(FillAsk, oneshot::Sender<Answer>)> {
+        let mut asking = self.asking.lock();
+        if asking.as_ref().is_none_or(|(a, _)| a != id) {
+            return None;
+        }
+        let (_, tx) = asking.take()?;
+        drop(asking);
+        let mut ask = None;
+        self.update(|st| {
+            ask = st.ask.take();
+            true
+        });
+        Some((ask?, tx))
+    }
+
+    fn end_ask(&self) {
+        if let Some((_, tx)) = self.asking.lock().take() {
+            let _ = tx.send(Answer::Failed("the page was closed".into()));
+        }
+        self.st.lock().ask = None;
+    }
+
+    /// Fill the page's login form (username, password), if the page is still at `origin`.
+    pub async fn fill_login(&self, origin: &str, username: &str, password: &str) -> Result<Value, String> {
+        self.call_world("fillLogin", json!({ "origin": origin, "username": username, "password": password })).await
+    }
+
+    /// Fill the page's address fields, if the page is still at `origin`.
+    pub async fn fill_address(&self, origin: &str, fields: &std::collections::BTreeMap<&str, String>) -> Result<Value, String> {
+        self.call_world("fillAddress", json!({ "origin": origin, "fields": fields })).await
+    }
+
+    /// Call page.js's `fun` with `arg` (passed as a value, never written into script text). The
+    /// answer of a failed call does not repeat `arg`.
+    async fn call_world(&self, fun: &str, arg: Value) -> Result<Value, String> {
+        let declaration = format!("function (a) {{ return globalThis.__wb.{fun}(a) }}");
+        for fresh in [false, true] {
+            let ctx = self.world(fresh).await?;
+            let params = json!({
+                "functionDeclaration": declaration,
+                "executionContextId": ctx,
+                "arguments": [{ "value": arg }],
+                "returnByValue": true,
+                "awaitPromise": true,
+            });
+            match self.cdp.call("Runtime.callFunctionOn", params, Some(&self.session)).await {
+                Err(e) if !fresh && e.to_lowercase().contains("context") => continue,
+                Err(e) => return Err(e),
+                Ok(r) if r.get("exceptionDetails").is_some() => {
+                    let text = r.pointer("/exceptionDetails/exception/description").and_then(Value::as_str).unwrap_or_default();
+                    if !fresh && text.contains("__wb") {
+                        continue;
+                    }
+                    return Err("a script of the page got in the way".into());
+                }
+                Ok(r) => return Ok(r.pointer("/result/value").cloned().unwrap_or(Value::Null)),
+            }
+        }
+        Err("the page changed".into())
+    }
+
     // ------------------------------------------------------------------ acting
 
     /// Send input to the page. Chrome answers input once the page handled it, and a handler that
@@ -808,6 +897,7 @@ impl Tab {
 
     pub async fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.end_ask();
         let _ = self.cdp.call("Target.closeTarget", json!({ "targetId": self.target_id }), None).await;
         self.cdp.unsubscribe(&self.session);
         self.changed.send_modify(|n| *n += 1);
@@ -816,6 +906,7 @@ impl Tab {
     /// Chrome took the page away (closed, crashed beyond recovery, the browser exited).
     pub fn gone(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.end_ask();
         self.cdp.unsubscribe(&self.session);
         self.changed.send_modify(|n| *n += 1);
     }

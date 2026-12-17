@@ -10,6 +10,7 @@ import type {
   ActivityEvent,
   ActivityFeed,
   ApplyResult,
+  AutofillSummary,
   BrowserStatus,
   GlobalConfig,
   LocalModels,
@@ -102,6 +103,12 @@ export function useBrowserStatus() {
   const qc = useQueryClient()
   useEvent('browser.closed', () => void qc.invalidateQueries({ queryKey: pk.browser }))
   return useQuery({ queryKey: pk.browser, queryFn: () => api.get<BrowserStatus>('/api/browser'), refetchInterval: 15_000 })
+}
+
+/** Filling pages from Chrome: how many logins and addresses the profile has, and whether its
+ * passwords can be read here. Asked only while it is on. */
+export function useAutofillSummary(on: boolean) {
+  return useQuery({ queryKey: [...pk.browser, 'autofill'], queryFn: () => api.get<AutofillSummary>('/api/browser/autofill'), enabled: on, staleTime: 30_000 })
 }
 
 export async function stopBrowser() {

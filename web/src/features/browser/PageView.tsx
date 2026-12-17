@@ -10,6 +10,7 @@ import { CLOSE_SESSION_ENDED, wsUrl } from '@/api/client'
 import { getHealth } from '@/api/health'
 import { toast } from '@/shell/actions'
 import { Button, Input, Spinner } from '@/ui'
+import { AskCard } from './FillMenu'
 import { buttonName, flingStep, flingVelocity, MOD, modifiers, pagePoint, routeKey, TAP_SLOP, tapKey, viewFor, wheelDelta, type KeyMsg } from './logic'
 import { upsertTab, useTab } from './store'
 import type { BrowserTab, NavAction } from './types'
@@ -462,6 +463,7 @@ export const PageView = forwardRef<PageViewHandle, Props>(function PageView({ ta
         </div>
       )}
       {tab?.dialog && <DialogCard tab={tab} answer={(accept, text) => send({ t: 'dialog', accept, text })} />}
+      {tab?.ask && !tab.dialog && <AskCard key={tab.ask.id} tab={tab} />}
     </div>
   )
 })

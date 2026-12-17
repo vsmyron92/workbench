@@ -4,11 +4,12 @@
 // keyboard button types into the page.
 
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, Bot, Globe, Keyboard, KeyboardOff, Plus, RotateCw, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Bot, Globe, Keyboard, KeyboardOff, KeyRound, Plus, RotateCw, X } from 'lucide-react'
 import { useProjects } from '@/api/queries'
 import { toastError } from '@/shell/actions'
 import { Button, EmptyState, Input } from '@/ui'
 import { agentChip, hostOf, openedByText, PHONE_KEYS, shortUrl, sortTabs, tabTitle, tapKey } from './logic'
+import { openFillMenu } from './FillMenu'
 import { PageView, type PageViewHandle } from './PageView'
 import { SigninsBanner } from './SigninsBanner'
 import { closeTab, navigate, openTab, useBrowser } from './store'
@@ -63,6 +64,9 @@ export function MobileBrowser({ projectId }: { projectId: string | null }) {
       {typing && (
         // Keys a phone's keyboard lacks. Pressing them keeps the keyboard up.
         <div className="wb-browser-keyrow" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()}>
+          <button onClick={(e) => void openFillMenu(e.currentTarget, tab.id)} aria-label="Fill in a saved login or address">
+            <KeyRound size={16} />
+          </button>
           {PHONE_KEYS.map((k) => (
             <button key={k.key} onClick={() => view.current?.sendKeys(tapKey(k.key, k.code))} aria-label={k.key}>
               {k.label}

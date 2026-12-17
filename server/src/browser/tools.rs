@@ -1,5 +1,5 @@
 //! MCP tools: `browser_open`, `browser_tabs`, `browser_navigate`, `browser_read`,
-//! `browser_screenshot`, `browser_act`, `browser_close`.
+//! `browser_screenshot`, `browser_act`, `browser_fill`, `browser_close`.
 //!
 //! A session sees and uses only the pages of its own project (`McpCtx::may_see_project`); every
 //! call is shown on the page's panel ("used by <session> · clicked e12"). The browser holds the
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::autofill;
 use super::tab::{Action, ReadOpts, STALE, Tab};
 use super::{OpenedBy, session_title};
 use crate::app::AppState;
@@ -138,6 +139,30 @@ pub fn tools() -> Vec<McpTool> {
             }),
             true,
             act,
+        ),
+        mcp::tool(
+            "browser_fill",
+            "Fill the user's saved login (username and password) or saved address from their Chrome into the page's form, \
+             without you seeing the password: for signing in where the browser is not signed in yet. `what: \"login\"` \
+             fills a login saved for the page's own site (`username` picks one when there are several); \
+             `what: \"address\"` fills name, email, phone and address fields (`address`: part of its label). Focus a field \
+             of the form first (browser_act click) when the page has several forms. Unless the user let agents fill \
+             freely, Workbench asks them in the page and they choose which one: the call waits up to 2 minutes for their \
+             answer; a refusal is final. Then submit with browser_act. A filled password reads as •••• and cannot be \
+             copied. Only when the user turned on filling from Chrome (Settings › Browser).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab": tab_prop,
+                    "what": { "type": "string", "enum": ["login", "address"] },
+                    "username": { "type": "string", "description": "login: the saved username to fill, when several are saved for the site." },
+                    "address": { "type": "string", "description": "address: a part of the saved address's label (a name, a street)." }
+                },
+                "required": ["tab", "what"],
+                "additionalProperties": false
+            }),
+            true,
+            fill,
         ),
         mcp::tool(
             "browser_close",
@@ -321,6 +346,14 @@ async fn act(state: AppState, ctx: McpCtx, args: Value) -> Result<ToolOutput, Ap
     let now = tab.info();
     let moved = if now.url != before { " It went to another page: read it again for new element numbers." } else { "" };
     Ok(ToolOutput::Text(format!("{done}{moved} Now: {}.", where_now(&tab))))
+}
+
+async fn fill(state: AppState, ctx: McpCtx, args: Value) -> Result<ToolOutput, ApiError> {
+    let tab = page(&state, &ctx, &args)?;
+    let what = str_arg(&args, "what").unwrap_or_default();
+    let text = autofill::agent_fill(&state, &ctx, &tab, what, str_arg(&args, "username"), str_arg(&args, "address")).await?;
+    tab.settle_after(Duration::from_secs(3)).await;
+    Ok(ToolOutput::Text(format!("{text} Now: {}", where_now(&tab))))
 }
 
 async fn close(state: AppState, ctx: McpCtx, args: Value) -> Result<ToolOutput, ApiError> {
