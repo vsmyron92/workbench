@@ -1278,3 +1278,46 @@
 .wb-ag-target-name {
   flex: 1;
 }
+/* The phone's terminal and its select mode (SelectText): the terminal's text over it, at
+   the same place and in the same font, where the phone's own selection works. */
+.wb-ag-mobile-screen {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.wb-ag-mobile-term .wb-ag-term {
+  /* A long press is select mode, not iOS's callout. */
+  -webkit-touch-callout: none;
+}
+.wb-ag-select {
+  position: absolute;
+  inset: 0;
+  padding: 2px 0 0 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--bg);
+  color: var(--fg);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.wb-ag-select pre {
+  margin: 0;
+  font: inherit;
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  tab-size: 8;
+}
+.wb-ag-select-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 4px 6px 4px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+  flex: none;
+}

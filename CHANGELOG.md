@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.27.0 - 2026-12-17
+
+Workbench's browser fills pages with the passwords, usernames and addresses saved in your Chrome (see "Saved
+logins and addresses" in `docs/browser.md`), and a phone selects and copies the text of terminals.
+
+- **The key button** (toolbar, and the phone's key row) fills the page with a login saved for its site, one of
+  your addresses, or any other saved login after a search. Turn it on in Settings → Browser → Fill in from
+  Chrome, or when the key button offers to.
+- **Agents ask:** `browser_fill` puts a card over the page that names the agent and lists the site's logins; you
+  choose one and fill, or refuse. The agent learns which fields were filled, never the password. Settings can
+  let agents fill without asking, or never.
+- A filled password stays hidden in the page, also from its "show password" button, and cannot be copied.
+  Passwords never reach the web client, agents or logs. Linux, with Chrome's keys in the desktop keyring
+  (Secret Service); not KWallet.
+- **Select and copy on the phone:** in a session's or a shell's terminal, touch and hold text, or tap the new
+  select button, and the phone's own selection handles work there; Copy copies the selection, a long line the
+  terminal wrapped as one line, also over plain http (where Ctrl+C in a terminal now copies too).
+- Settings no longer keeps a stale value after a change made elsewhere (another device, the key button's
+  turn-on dialog) while the page was open.
+
 ## 0.26.0 - 2026-12-16
 
 Web pages as tabs of Workbench, for you and for agents: Workbench's own browser, a Chrome on the Workbench

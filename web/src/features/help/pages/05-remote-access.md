@@ -48,6 +48,8 @@ If the QR code shows a `localhost` address, `public_url` is not set. Open Settin
 
 Open the address on the phone and choose *Add to Home Screen*: Workbench then runs as an app. The phone shows Agents (with the permission requests), Git, Workspace, Files, CI, Apps and More. Code intelligence, the debugger and Local History are desktop-only.
 
+In a session's terminal, drag to scroll. To copy, **touch and hold** the text (or tap the **⌶** button at the top): the word under your finger is selected, the phone's handles widen the selection, and **Copy** copies it, also over plain http. **×** goes back to the keys.
+
 ## Push notifications
 
 In **Settings → Notifications → Push** (or the phone's More tab) you can turn on notifications that arrive while Workbench is closed:

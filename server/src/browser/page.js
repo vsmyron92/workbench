@@ -15,6 +15,8 @@
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim()
   const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s)
   const quote = (s) => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
+  /** Password fields Workbench filled from Chrome: masked to agents and in the picture, never copied. */
+  const filled = new WeakSet()
 
   function roleOf(el) {
     const r = el.getAttribute('role')
@@ -95,7 +97,7 @@
       } else if (ty === 'file') {
         if (el.files && el.files.length) s += ' ' + el.files.length + ' file(s)'
       } else if (ty !== 'button' && ty !== 'submit' && ty !== 'reset' && ty !== 'image' && el.value) {
-        s += ' = ' + (ty === 'password' ? '"••••"' : quote(cut(el.value.replace(/\s+/g, ' '), 200)))
+        s += ' = ' + (ty === 'password' || filled.has(el) ? '"••••"' : quote(cut(el.value.replace(/\s+/g, ' '), 200)))
       }
     } else if (t === 'SELECT') {
       const o = el.selectedOptions && el.selectedOptions[0]
@@ -334,7 +336,8 @@
   }
 
   function selection() {
-    const a = document.activeElement
+    const a = deepActive()
+    if (a && (filled.has(a) || (a.getAttribute('type') || '').toLowerCase() === 'password')) return ''
     if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && typeof a.selectionStart === 'number') {
       try {
         return a.value.slice(a.selectionStart, a.selectionEnd)
@@ -345,6 +348,186 @@
     return String(getSelection() || '')
   }
 
-  globalThis.__wb = { snapshot, plainText, locate, selectContents, choose, hasText, selection }
+  // ---------------------------------------------------------------- filling from Chrome
+  // The values come as the argument of one call (Runtime.callFunctionOn) and go into the page's
+  // fields only if the page is still at the origin they were chosen for.
+
+  function deepActive() {
+    let a = document.activeElement
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement
+    return a
+  }
+
+  /** Every input, select and textarea, open shadow roots included. */
+  function formFields(root, out) {
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    for (let n = w.currentNode; n; n = w.nextNode()) {
+      if (n.tagName === 'INPUT' || n.tagName === 'SELECT' || n.tagName === 'TEXTAREA') out.push(n)
+      if (n.shadowRoot) formFields(n.shadowRoot, out)
+    }
+    return out
+  }
+
+  function usable(el) {
+    if (!el.isConnected || el.disabled || el.readOnly) return false
+    const r = el.getBoundingClientRect()
+    if (r.width < 2 || r.height < 2) return false
+    const cs = getComputedStyle(el)
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05
+  }
+
+  const typeOf = (el) => (el.getAttribute('type') || '').toLowerCase()
+  const auto = (el) => (el.getAttribute('autocomplete') || '').toLowerCase()
+  const TEXTY = new Set(['', 'text', 'email', 'tel', 'url', 'search', 'number'])
+  function hint(el) {
+    // A label's own words, not those of the field inside it (a select's options).
+    const labels = el.labels ? [...el.labels].map((l) => [...l.childNodes].filter((n) => !n.contains(el)).map((n) => n.textContent).join(' ')).join(' ') : ''
+    return [el.name, el.id, auto(el), el.getAttribute('placeholder'), el.getAttribute('aria-label'), labels].join(' ').toLowerCase()
+  }
+
+  function setValue(el, v) {
+    el.focus()
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, v)
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+
+  /** The username and password fields of the page's login form (either may be missing: a
+   * sign-in in two steps). The focused field wins. */
+  function loginFields() {
+    const all = formFields(document, []).filter((el) => el.tagName === 'INPUT' && usable(el))
+    const active = deepActive()
+    const pws = all.filter((el) => typeOf(el) === 'password')
+    const pass =
+      (pws.includes(active) && active) ||
+      pws.find((el) => auto(el).includes('current-password')) ||
+      pws.find((el) => !auto(el).includes('new-password')) ||
+      pws[0] ||
+      null
+    const texts = all.filter((el) => TEXTY.has(typeOf(el)))
+    if (active && texts.includes(active)) return { user: active, pass }
+    const before = pass ? texts.filter((el) => (!pass.form || el.form === pass.form) && el.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING) : texts
+    const userish = /user|e-?mail|login|account|identifier|member|customer|phone/
+    const user =
+      before.find((el) => auto(el).split(/\s+/).includes('username')) ||
+      [...before].reverse().find((el) => typeOf(el) === 'email' || userish.test(hint(el))) ||
+      (pass ? before[before.length - 1] : null) ||
+      null
+    return { user, pass }
+  }
+
+  let guarded = false
+  /** Copying, cutting or dragging a filled password out of the page does nothing. */
+  function guard() {
+    if (guarded) return
+    guarded = true
+    const stop = (e) => {
+      const t = e.composedPath ? e.composedPath()[0] : e.target
+      if (filled.has(t) || filled.has(deepActive())) e.preventDefault()
+    }
+    for (const ev of ['copy', 'cut', 'dragstart']) document.addEventListener(ev, stop, true)
+  }
+
+  function fillLogin(a) {
+    if (location.origin !== a.origin) return { error: 'origin' }
+    const { user, pass } = loginFields()
+    const fillUser = user && a.username
+    if (!fillUser && !pass) return { error: 'none' }
+    if (fillUser) setValue(user, a.username)
+    if (pass) {
+      setValue(pass, a.password)
+      filled.add(pass)
+      pass.style.setProperty('-webkit-text-security', 'disc', 'important')
+      guard()
+    }
+    const field = (el) => {
+      const n = nameOf(el, 'textbox')
+      return n ? 'the field ' + quote(n) : 'the ' + (typeOf(el) || 'text') + ' field'
+    }
+    return { user: fillUser ? field(user) : null, pass: pass ? field(pass) : null }
+  }
+
+  // autocomplete tokens, and the words of a field's name, id, placeholder and label, by the
+  // address field they ask for.
+  const AUTOCOMPLETE = {
+    'given-name': 'givenName', 'additional-name': 'additionalName', 'family-name': 'familyName', name: 'name',
+    email: 'email', tel: 'tel', 'tel-national': 'tel', organization: 'organization', 'street-address': 'street',
+    'address-line1': 'line1', 'address-line2': 'line2', 'address-level2': 'city', 'address-level1': 'region',
+    'postal-code': 'postalCode', country: 'country', 'country-name': 'countryName',
+  }
+  const GUESSES = [
+    ['email', /e-?mail/],
+    ['tel', /phone|mobile|telephone|\btel\b/],
+    ['givenName', /first.?name|given.?name|fname|forename/],
+    ['familyName', /last.?name|family.?name|surname|lname/],
+    ['organization', /company|organi[sz]ation|business/],
+    ['postalCode', /zip|postal|post.?code/],
+    ['city', /city|town|locality|suburb/],
+    ['region', /state|province|region|county/],
+    ['country', /country/],
+    ['line2', /address.?(line)?.?2|apartment|\bapt\b|suite|\bunit\b/],
+    ['street', /address|street|\baddr/],
+    ['name', /full.?name|your.?name|\bname\b/],
+  ]
+  const NOT_ADDRESS = /^(cc-|current-password|new-password|one-time-code|username|webauthn|bday|sex|url|photo|impp|language)/
+
+  function addressKind(el) {
+    const ty = typeOf(el)
+    if (['password', 'hidden', 'checkbox', 'radio', 'file', 'submit', 'button', 'image', 'reset', 'range', 'color', 'date'].includes(ty)) return null
+    const tokens = auto(el).split(/\s+/).filter((t) => t && !/^(section-|shipping$|billing$|home$|work$|mobile$|fax$|pager$)/.test(t))
+    for (const t of tokens) {
+      if (AUTOCOMPLETE[t]) return AUTOCOMPLETE[t]
+      if (NOT_ADDRESS.test(t)) return null
+    }
+    if (ty === 'email') return 'email'
+    if (ty === 'tel') return 'tel'
+    const h = hint(el)
+    for (const [k, re] of GUESSES) if (re.test(h)) return k
+    return null
+  }
+
+  function pick(sel, wanted) {
+    const ws = wanted.filter(Boolean).map((w) => clean(String(w)).toLowerCase())
+    const o = [...sel.options].find((o) => ws.includes(o.value.toLowerCase()) || ws.includes(clean(o.text).toLowerCase()))
+    if (!o) return false
+    setValue(sel, o.value)
+    return true
+  }
+
+  /** Fill the address fields of the focused field's form (or of the page): empty ones, and the
+   * focused one. */
+  function fillAddress(a) {
+    if (location.origin !== a.origin) return { error: 'origin' }
+    const f = a.fields
+    let countryName = f.country || ''
+    try {
+      if (f.country) countryName = new Intl.DisplayNames(['en'], { type: 'region' }).of(f.country) || f.country
+    } catch {
+      /* not a region code */
+    }
+    const active = deepActive()
+    const form = active && active.form
+    const done = []
+    for (const el of formFields(document, []).filter((el) => usable(el) && (!form || el.form === form))) {
+      const k = addressKind(el)
+      if (!k) continue
+      if (el.tagName === 'SELECT') {
+        const wanted = k === 'country' || k === 'countryName' ? [f.country, countryName] : [f[k]]
+        if (pick(el, wanted)) done.push(k)
+        continue
+      }
+      let v = k === 'country' || k === 'countryName' ? countryName : f[k]
+      if (!v) continue
+      if (el.value && el !== active) continue
+      if (k === 'street' && el.tagName === 'INPUT') v = v.replace(/\n+/g, ', ')
+      setValue(el, v)
+      done.push(k)
+    }
+    if (active && active.isConnected && done.length) active.focus()
+    return done.length ? { filled: done } : { error: 'none' }
+  }
+
+  globalThis.__wb = { snapshot, plainText, locate, selectContents, choose, hasText, selection, fillLogin, fillAddress }
   return true
 })()

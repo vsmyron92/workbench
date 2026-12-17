@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   afterClose,
   agentChip,
+  fillEntries,
   flingStep,
   flingVelocity,
   MOD,
@@ -138,6 +139,7 @@ describe('naming', () => {
     crashed: false,
     error: null,
     viewers: 0,
+    ask: null,
     ...over,
   })
 
@@ -177,5 +179,42 @@ describe('a page that went away', () => {
     expect(afterClose('exited', 1)).toMatchObject({ reopen: false, message: 'The browser stopped.' })
     expect(afterClose(null, 0)).toMatchObject({ reopen: true })
     expect(afterClose(null, 3)).toMatchObject({ reopen: false })
+  })
+})
+
+describe('the key menu', () => {
+  const login = (id: string, username: string) => ({ id, username, realm: 'https://github.com/', site: 'github.com' })
+
+  it('lists the logins of the site, the addresses, and a search when there are more', () => {
+    const entries = fillEntries({
+      enabled: true,
+      site: 'github.com',
+      logins: [login('p1', 'alice'), login('p2', '')],
+      addresses: [{ id: 'g1', label: 'Alice Example, Main St 1' }],
+      allLogins: 40,
+    })
+    expect(entries).toEqual([
+      { kind: 'login', id: 'p1', label: 'alice' },
+      { kind: 'login', id: 'p2', label: '(no username)' },
+      'separator',
+      { kind: 'address', id: 'g1', label: 'Alice Example, Main St 1' },
+      'separator',
+      { kind: 'search', label: 'Other saved logins…' },
+      { kind: 'settings', label: 'Fill-in settings…' },
+    ])
+  })
+
+  it('says when the site has no login, and offers no search of nothing', () => {
+    expect(fillEntries({ enabled: true, site: 'example.com', logins: [], addresses: [], allLogins: 0 })).toEqual([
+      { kind: 'note', label: 'No login saved for example.com' },
+      'separator',
+      { kind: 'settings', label: 'Fill-in settings…' },
+    ])
+  })
+
+  it('shows what went wrong instead', () => {
+    const entries = fillEntries({ enabled: true, error: 'the desktop keyring is locked: unlock it on the desktop, then fill again' })
+    expect(entries[0]).toEqual({ kind: 'note', label: 'the desktop keyring is locked: unlock it on the desktop, then fill again' })
+    expect(entries.some((e) => e !== 'separator' && e.kind === 'login')).toBe(false)
   })
 })

@@ -157,7 +157,9 @@ export interface GlobalConfig {
   /**
    * Workbench's browser (server/src/browser BrowserConfig). `enabled` (default true); `signins`
    * (default `own`): its own profile, or `chrome`, a copy of a Chrome profile's sign-ins;
-   * `chrome_profile` (default the one Chrome used last); `program`, `password_store`: rarely set.
+   * `chrome_profile` (default the one Chrome used last); `program`, `password_store`: rarely set;
+   * `autofill` (default false): fill pages with that profile's saved logins and addresses;
+   * `agent_autofill` (default `ask`): whether agents may.
    */
   browser?: {
     enabled?: boolean | null
@@ -165,6 +167,8 @@ export interface GlobalConfig {
     chrome_profile?: string | null
     program?: string | null
     password_store?: string | null
+    autofill?: boolean | null
+    agent_autofill?: 'ask' | 'always' | 'never' | null
   } | null
   extra_roots: string[]
   secrets: Record<string, SecretRef>
@@ -183,8 +187,21 @@ export interface BrowserStatus {
   browsers: { name: string; program: string; userData: string | null }[]
   profileSource: string | null
   profiles: { dir: string; name: string; signedIn: boolean }[]
+  autofill: boolean
+  agentAutofill: 'ask' | 'always' | 'never'
   running: { version: string; program: string; name: string; signins: 'own' | 'chrome'; profile: string | null; note: string | null; tabs: number } | null
   error: string | null
+}
+
+/** GET /api/browser/autofill: Settings › Browser › Fill in from Chrome. */
+export interface AutofillSummary {
+  enabled: boolean
+  profile?: string
+  logins?: number
+  addresses?: number
+  /** One saved password was decrypted to see that they can be. */
+  readable?: boolean | null
+  error?: string | null
 }
 
 export interface SettingsInfo {

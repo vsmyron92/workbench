@@ -1,13 +1,14 @@
 // Phone tab: session list → full-screen terminal with touch scrolling, an extra-keys bar
 // (phones lack Esc/Tab/Ctrl/arrows) and a compose box that sends through /input — the
-// robust way to type on a phone (autocorrect, dictation, IME).
+// robust way to type on a phone (autocorrect, dictation, IME). A long press, or the
+// select button, opens select mode (SelectText): the phone's own selection and Copy.
 
-import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, ChevronLeft, MoreVertical, Plus, SendHorizontal, SquareTerminal } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { AlertTriangle, ChevronLeft, Copy, MoreVertical, Plus, SendHorizontal, SquareTerminal, TextCursor, X } from 'lucide-react'
 import { useTerminals } from '@/api/queries'
 import type { TerminalInfo } from '@/api/types'
-import { toastError } from '@/shell/actions'
-import { Button, Checkbox, EmptyState, ErrorBox, IconButton, Loading, showMenuAt, TimeAgo } from '@/ui'
+import { toast, toastError } from '@/shell/actions'
+import { Button, Checkbox, copyText, EmptyState, ErrorBox, IconButton, Loading, showMenuAt, TimeAgo } from '@/ui'
 import { terminalMenu } from './actions'
 import { terminalsApi } from './api'
 import { newShell } from './commands'
@@ -20,8 +21,9 @@ import { ContainerBadge, ProviderBadge, StateChip, StateDot } from './parts'
 import { PermissionRequest } from './Permission'
 import { dismissPermissionToasts } from './permissionToasts'
 import { useAgentsUi } from './store'
+import { selectionIn, SelectText } from './SelectText'
 import { ExitBanner, useMarkSeen } from './TerminalPanel'
-import { TerminalView, type TerminalViewHandle } from './TerminalView'
+import { TerminalView, type TerminalText, type TerminalViewHandle } from './TerminalView'
 
 function Compose({ t, onUse }: { t: TerminalInfo; onUse: () => void }) {
   const [text, setText] = useState('')
@@ -69,6 +71,21 @@ function Compose({ t, onUse }: { t: TerminalInfo; onUse: () => void }) {
   )
 }
 
+/** Select mode's bar, in place of the keys: Copy what is selected, or leave. */
+function SelectBar({ selected, onCopy, onDone }: { selected: string; onCopy: () => void; onDone: () => void }) {
+  // Pressing a button must not take the selection away (nor move the focus).
+  const keep = (e: React.PointerEvent) => e.preventDefault()
+  return (
+    <div className="wb-ag-select-bar">
+      <span className="wb-grow wb-ellipsis wb-small wb-muted">{selected ? `${selected.length} characters selected` : 'Touch and hold text to select it'}</span>
+      <Button variant="primary" icon={Copy} disabled={!selected} onPointerDown={keep} onClick={onCopy}>
+        Copy
+      </Button>
+      <IconButton icon={X} label="Done selecting" onPointerDown={keep} onClick={onDone} />
+    </div>
+  )
+}
+
 function MobileTerminal({ t, onBack, onReplaced }: { t: TerminalInfo; onBack: () => void; onReplaced: (next: TerminalInfo) => void }) {
   const view = useRef<TerminalViewHandle | null>(null)
   useMarkSeen(t, true)
@@ -80,6 +97,32 @@ function MobileTerminal({ t, onBack, onReplaced }: { t: TerminalInfo; onBack: ()
   }, [pendingId, t.id])
   // Using the keys bar or the compose box is using this view: the PTY takes the phone's size.
   const claim = () => view.current?.claim()
+
+  // Select mode: the terminal's text, taken when it opened, where the phone selects.
+  const [selecting, setSelecting] = useState<{ text: TerminalText; at: { x: number; y: number } | null } | null>(null)
+  const [selected, setSelected] = useState('')
+  const screen = useRef<HTMLDivElement>(null)
+  const startSelecting = useCallback((at: { x: number; y: number } | null) => {
+    const text = view.current?.text()
+    if (text) setSelecting({ text, at })
+  }, [])
+  const stopSelecting = () => {
+    setSelecting(null)
+    setSelected('')
+    window.getSelection()?.removeAllRanges()
+  }
+  const copySelected = async () => {
+    const text = selectionIn(screen.current) || selected
+    if (!text) return
+    if (await copyText(text)) {
+      // Briefly: it sits over the bar, where the next selection is copied.
+      toast('success', 'Copied', { timeout: 1500 })
+      stopSelecting()
+    } else {
+      toast('warning', 'This browser did not let Workbench copy: use the phone’s own Copy on the selection')
+    }
+  }
+  const onLongPress = useCallback((x: number, y: number) => startSelecting({ x, y }), [startSelecting])
   return (
     <div className="wb-ag-mobile-term">
       <div className="wb-ag-mobile-bar">
@@ -89,6 +132,7 @@ function MobileTerminal({ t, onBack, onReplaced }: { t: TerminalInfo; onBack: ()
           <div className="wb-ellipsis wb-ag-mobile-title">{t.title}</div>
           {t.agent && <div className="wb-ellipsis wb-xs wb-muted">{agentMeta(t.agent).join(' · ')}</div>}
         </div>
+        <IconButton icon={TextCursor} label="Select text" active={!!selecting} onClick={() => (selecting ? stopSelecting() : startSelecting(null))} />
         <IconButton icon={MoreVertical} label="More" onClick={(e) => showMenuAt(e.currentTarget, terminalMenu(t, { open: false, onReplaced }))} />
       </div>
       {pending ? (
@@ -103,26 +147,32 @@ function MobileTerminal({ t, onBack, onReplaced }: { t: TerminalInfo; onBack: ()
           </div>
         )
       )}
-      <TerminalView ref={view} terminalId={t.id} visible mobile />
+      <div className="wb-ag-mobile-screen" ref={screen}>
+        <TerminalView ref={view} terminalId={t.id} visible mobile onLongPress={onLongPress} />
+        {selecting && <SelectText text={selecting.text} at={selecting.at} onSelection={setSelected} />}
+      </div>
       {!isRunning(t) && <ExitBanner t={t} onReplaced={onReplaced} />}
+      {selecting && <SelectBar selected={selected} onCopy={() => void copySelected()} onDone={stopSelecting} />}
       {isRunning(t) && (
         <>
-          <div className="wb-ag-keys">
-            {EXTRA_KEYS.map((k) => (
-              <button
-                key={k.label}
-                title={k.title}
-                onPointerDown={(e) => {
-                  // Keep the soft keyboard (and focus) where it is.
-                  e.preventDefault()
-                  claim()
-                  view.current?.send(k.seq)
-                }}
-              >
-                {k.label}
-              </button>
-            ))}
-          </div>
+          {!selecting && (
+            <div className="wb-ag-keys">
+              {EXTRA_KEYS.map((k) => (
+                <button
+                  key={k.label}
+                  title={k.title}
+                  onPointerDown={(e) => {
+                    // Keep the soft keyboard (and focus) where it is.
+                    e.preventDefault()
+                    claim()
+                    view.current?.send(k.seq)
+                  }}
+                >
+                  {k.label}
+                </button>
+              ))}
+            </div>
+          )}
           <Compose t={t} onUse={claim} />
         </>
       )}
@@ -182,7 +232,7 @@ export function MobileAgents({ projectId }: { projectId: string | null }) {
     if (current && current.projectId !== projectId) setSelected(null)
   }, [projectId, current, setSelected])
 
-  if (current) return <MobileTerminal t={current} onBack={() => setSelected(null)} onReplaced={(next) => setSelected(next.id)} />
+  if (current) return <MobileTerminal key={current.id} t={current} onBack={() => setSelected(null)} onReplaced={(next) => setSelected(next.id)} />
   if (error) return <ErrorBox error={error} />
   if (isLoading) return <Loading />
 

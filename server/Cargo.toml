@@ -1,6 +1,6 @@
 [package]
 name = "workbench"
-version = "0.26.0"
+version = "0.27.0"
 edition = "2024"
 description = "AI-centric developer workspace: Claude Code sessions, editor, git, GitLab, Atlassian and deployed apps in one window"
 license = "MIT"
@@ -23,6 +23,12 @@ opt-level = 2
 
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+# Browser autofill: Chrome's saved passwords are AES-128-CBC with a PBKDF2-HMAC-SHA1 key.
+aes = "0.9"
+cbc = "0.2"
+hmac = "0.12"
+sha1 = "0.10"
+zeroize = "1"
 ammonia = "4.2.0"
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
@@ -89,8 +95,14 @@ tokio-postgres-rustls = "0.14.0"
 rustls-platform-verifier = "0.7"
 
 [target.'cfg(unix)'.dependencies]
+# Browser autofill reads Chrome's saved logins and addresses (SQLite).
+rusqlite = { version = "0.44", features = ["bundled"] }
 libc = "0.2.189"
 nix = { version = "0.31", features = ["signal", "process", "term", "fs", "user"] }
+
+# Browser autofill: Chrome's key in the desktop keyring (the same client `keyring` uses).
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5", features = ["crypto-rust"] }
 
 # Windows: the util::os layer (docs/windows-port.md).
 [target.'cfg(windows)'.dependencies]

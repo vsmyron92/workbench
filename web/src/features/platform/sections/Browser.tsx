@@ -7,21 +7,37 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Power, RotateCcw, Save } from 'lucide-react'
 import { toast, toastError } from '@/shell/actions'
 import { Button, Checkbox, ErrorBox, Loading, Select } from '@/ui'
-import { patchSettings, pk, reportApply, stopBrowser, useBrowserStatus, useSettings } from '../api'
+import { patchSettings, pk, reportApply, stopBrowser, useAutofillSummary, useBrowserStatus, useSettings } from '../api'
 import { Group, Note, Page, Row, Segmented, useDraft } from '../common'
 
 type Signins = 'own' | 'chrome'
+
+type AgentFill = 'ask' | 'always' | 'never'
 
 interface Draft {
   enabled: boolean
   signins: Signins
   profile: string
+  autofill: boolean
+  agents: AgentFill
 }
 
 const SIGNINS: { value: Signins; label: string }[] = [
   { value: 'own', label: 'Its own' },
   { value: 'chrome', label: 'Your Chrome’s' },
 ]
+
+const AGENTS: { value: AgentFill; label: string }[] = [
+  { value: 'ask', label: 'Ask me each time' },
+  { value: 'always', label: 'Always' },
+  { value: 'never', label: 'Never' },
+]
+
+const AGENT_HINTS: Record<AgentFill, string> = {
+  ask: 'An agent’s request shows over the page: you choose the login or address, or refuse. The agent never sees a password.',
+  always: 'Agents fill a login saved for the page’s own site, or an address, without asking. They never see a password, but they can sign in as you.',
+  never: 'Only you fill pages from Chrome.',
+}
 
 export function BrowserSection() {
   const settings = useSettings()
@@ -34,7 +50,13 @@ export function BrowserSection() {
   const enabled = cfg?.enabled !== false
   const signins: Signins = cfg?.signins ?? 'own'
   const profile = cfg?.chrome_profile ?? s?.chromeProfile ?? s?.profiles[0]?.dir ?? 'Default'
-  const saved = useMemo<Draft | undefined>(() => (ready ? { enabled, signins, profile } : undefined), [ready, enabled, signins, profile])
+  const autofill = cfg?.autofill === true
+  const agents: AgentFill = cfg?.agent_autofill ?? 'ask'
+  const saved = useMemo<Draft | undefined>(
+    () => (ready ? { enabled, signins, profile, autofill, agents } : undefined),
+    [ready, enabled, signins, profile, autofill, agents],
+  )
+  const summary = useAutofillSummary(autofill)
   const { draft, setDraft, dirty, reset } = useDraft<Draft>(saved)
   const [busy, setBusy] = useState(false)
 
@@ -48,7 +70,9 @@ export function BrowserSection() {
             browser: {
               enabled: draft.enabled ? null : false,
               signins: draft.signins,
-              chrome_profile: draft.signins === 'chrome' ? draft.profile : (cfg?.chrome_profile ?? null),
+              chrome_profile: draft.signins === 'chrome' || draft.autofill ? draft.profile : (cfg?.chrome_profile ?? null),
+              autofill: draft.autofill ? true : null,
+              agent_autofill: draft.agents === 'ask' ? null : draft.agents,
             },
           },
           settings.data?.hash,
@@ -125,8 +149,11 @@ export function BrowserSection() {
             >
               <Segmented value={draft.signins} onChange={(signins) => setDraft({ ...draft, signins })} options={SIGNINS} />
             </Row>
-            {draft.signins === 'chrome' && (
-              <Row label="Chrome profile" hint={s.profiles.length ? undefined : `${chromeName} has no profiles on this machine yet.`}>
+            {(draft.signins === 'chrome' || draft.autofill) && (
+              <Row
+                label="Chrome profile"
+                hint={s.profiles.length ? 'Sign-ins and saved logins come from this profile.' : `${chromeName} has no profiles on this machine yet.`}
+              >
                 <Select aria-label="Chrome profile" value={draft.profile} onChange={(e) => setDraft({ ...draft, profile: e.target.value })}>
                   {s.profiles.map((p) => (
                     <option key={p.dir} value={p.dir}>
@@ -137,6 +164,37 @@ export function BrowserSection() {
                 </Select>
               </Row>
             )}
+          </Group>
+          <Group title="Fill in from Chrome">
+            <Row
+              label="Saved logins and addresses"
+              hint={`The key button of a page fills in the passwords and addresses saved in a profile of ${chromeName} on this machine. Workbench reads them from the profile when you fill a form and puts them into the page itself: a password never shows in Workbench and never reaches an agent. Nothing is copied or written back.`}
+            >
+              <Checkbox checked={draft.autofill} onChange={(on) => setDraft({ ...draft, autofill: on })}>
+                Fill pages with what your Chrome saved
+              </Checkbox>
+            </Row>
+            {draft.autofill && (
+              <Row label="Agents may fill them" hint={AGENT_HINTS[draft.agents]}>
+                <Segmented value={draft.agents} onChange={(agents) => setDraft({ ...draft, agents })} options={AGENTS} />
+              </Row>
+            )}
+            {autofill && (
+              <Row label="Found">
+                <span className="wb-small">
+                  {summary.isLoading
+                    ? 'Reading the profile…'
+                    : summary.data?.error
+                      ? ''
+                      : summary.data
+                        ? `${summary.data.logins ?? 0} saved ${summary.data.logins === 1 ? 'login' : 'logins'} and ${summary.data.addresses ?? 0} ${
+                            summary.data.addresses === 1 ? 'address' : 'addresses'
+                          } in the profile ${summary.data.profile ?? ''}${summary.data.readable ? '; passwords can be filled.' : '.'}`
+                        : ''}
+                </span>
+              </Row>
+            )}
+            {autofill && summary.data?.error && <Note tone="warning">{summary.data.error}</Note>}
           </Group>
           <Group
             title="Now"

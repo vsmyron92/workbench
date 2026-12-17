@@ -5,6 +5,9 @@
 // Phones fire touchmove faster than they paint, and xterm scrolls in whole lines, so the
 // drag is collected and applied once per animation frame; a release with speed keeps
 // scrolling and slows down (a fling), as native scrolling does.
+//
+// A finger held still is a long press (`onLongPress`): the phone's select mode, since
+// xterm selects with a mouse only.
 
 import type { Terminal } from '@xterm/xterm'
 
@@ -14,9 +17,19 @@ const FRICTION = 0.95
 const MIN_SPEED = 0.05
 /** Only the last part of the drag decides the release speed. */
 const SAMPLE_MS = 100
+/** How long a finger stays still for a long press, and how far it may wander (px). */
+export const LONG_PRESS_MS = 500
+const LONG_PRESS_SLOP = 10
 
-export function attachTouchScroll(term: Terminal, el: HTMLElement): () => void {
+export interface TouchOptions {
+  /** A finger held still on the terminal, at these client coordinates. */
+  onLongPress?: (x: number, y: number) => void
+}
+
+export function attachTouchScroll(term: Terminal, el: HTMLElement, opts: TouchOptions = {}): () => void {
   let lastY: number | null = null
+  let press: ReturnType<typeof setTimeout> | null = null // the long-press timer
+  let pressAt: { x: number; y: number } | null = null
   let acc = 0 // pixels not yet turned into lines
   let frame = 0
   let samples: { t: number; y: number }[] = []
@@ -53,6 +66,11 @@ export function attachTouchScroll(term: Terminal, el: HTMLElement): () => void {
     frame = 0
     speed = 0
   }
+  const unpress = () => {
+    if (press) clearTimeout(press)
+    press = null
+    pressAt = null
+  }
 
   const dragFrame: FrameRequestCallback = () => {
     frame = 0
@@ -75,15 +93,30 @@ export function attachTouchScroll(term: Terminal, el: HTMLElement): () => void {
 
   const onStart = (e: TouchEvent) => {
     cancel() // a touch stops a fling
+    unpress()
     if (e.touches.length === 1) {
-      lastY = e.touches[0].clientY
+      const { clientX: x, clientY: y } = e.touches[0]
+      lastY = y
       acc = 0
-      samples = [{ t: e.timeStamp, y: lastY }]
+      samples = [{ t: e.timeStamp, y }]
+      if (opts.onLongPress) {
+        pressAt = { x, y }
+        press = setTimeout(() => {
+          press = null
+          pressAt = null
+          lastY = null // the rest of this touch neither scrolls nor flings
+          opts.onLongPress?.(x, y)
+        }, LONG_PRESS_MS)
+      }
     } else {
       lastY = null
     }
   }
   const onMove = (e: TouchEvent) => {
+    if (pressAt && e.touches.length === 1) {
+      const t = e.touches[0]
+      if (Math.hypot(t.clientX - pressAt.x, t.clientY - pressAt.y) > LONG_PRESS_SLOP) unpress()
+    }
     if (lastY === null || e.touches.length !== 1) return
     const y = e.touches[0].clientY
     acc += lastY - y
@@ -94,6 +127,7 @@ export function attachTouchScroll(term: Terminal, el: HTMLElement): () => void {
     e.preventDefault() // no page rubber-banding
   }
   const onEnd = (e: TouchEvent) => {
+    unpress()
     if (lastY === null) return
     lastY = null
     const first = samples[0]
@@ -117,6 +151,7 @@ export function attachTouchScroll(term: Terminal, el: HTMLElement): () => void {
   el.addEventListener('touchcancel', onEnd)
   return () => {
     cancel()
+    unpress()
     el.removeEventListener('touchstart', onStart)
     el.removeEventListener('touchmove', onMove)
     el.removeEventListener('touchend', onEnd)

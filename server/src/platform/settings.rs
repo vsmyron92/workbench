@@ -359,6 +359,13 @@ pub fn patched(current: &GlobalConfig, patch: &Map<String, Value>) -> ApiResult<
             ));
         }
     }
+    if let Some(who) = obj.get("browser").and_then(|b| b.get("agent_autofill")).filter(|s| !s.is_null()) {
+        if !matches!(who.as_str(), Some("ask" | "always" | "never")) {
+            return Err(ApiError::bad_request(
+                "browser.agent_autofill must be \"ask\" (you allow each fill), \"always\" or \"never\"",
+            ));
+        }
+    }
     if let Some(profile) = obj.get("browser").and_then(|b| b.get("chrome_profile")).and_then(Value::as_str) {
         if !crate::browser::chrome::valid_profile_dir(profile) {
             return Err(ApiError::bad_request(format!("browser.chrome_profile {profile:?} is not a Chrome profile folder name")));

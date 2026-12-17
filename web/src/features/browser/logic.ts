@@ -1,7 +1,7 @@
 // Pure helpers of the browser slice: where a pointer lands on the page, which keys go to the
 // page, how a finger scrolls it, and how a page is named.
 
-import type { AgentUse, BrowserTab, CloseReason, OpenedBy } from './types'
+import type { AgentUse, BrowserTab, CloseReason, FillMenu, OpenedBy } from './types'
 
 // ---------------------------------------------------------------- pointer
 
@@ -242,4 +242,34 @@ export function afterClose(reason: CloseReason | null, reopened: number): { clos
 /** Order for the phone's list: this project's pages first, then the newest. */
 export function sortTabs(tabs: BrowserTab[], projectId: string | null): BrowserTab[] {
   return tabs.slice().sort((a, b) => Number(b.projectId === projectId) - Number(a.projectId === projectId) || b.createdAt - a.createdAt)
+}
+
+// ---------------------------------------------------------------- filling from Chrome
+
+export type FillEntry =
+  | { kind: 'login'; id: string; label: string }
+  | { kind: 'address'; id: string; label: string }
+  | { kind: 'note'; label: string }
+  | { kind: 'search'; label: string }
+  | { kind: 'settings'; label: string }
+  | 'separator'
+
+/** The entries of a page's key menu: the logins saved for its site, the addresses, a search of
+ * every login, the settings. */
+export function fillEntries(menu: FillMenu): FillEntry[] {
+  const out: FillEntry[] = []
+  if (menu.error) out.push({ kind: 'note', label: menu.error })
+  const logins = menu.logins ?? []
+  const site = menu.site || 'this site'
+  if (logins.length) for (const l of logins) out.push({ kind: 'login', id: l.id, label: l.username || '(no username)' })
+  else if (!menu.error) out.push({ kind: 'note', label: `No login saved for ${site}` })
+  const addresses = menu.addresses ?? []
+  if (addresses.length) {
+    out.push('separator')
+    for (const a of addresses) out.push({ kind: 'address', id: a.id, label: a.label })
+  }
+  out.push('separator')
+  if ((menu.allLogins ?? 0) > logins.length) out.push({ kind: 'search', label: 'Other saved logins…' })
+  out.push({ kind: 'settings', label: 'Fill-in settings…' })
+  return out
 }
