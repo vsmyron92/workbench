@@ -53,6 +53,8 @@ mod memory;
 mod messages;
 mod messages_cli;
 mod models;
+mod options;
+mod options_screen;
 mod peers;
 mod permission;
 mod providers;
@@ -636,7 +638,7 @@ impl Terminals {
             meta: if spec.meta.is_null() { json!({}) } else { spec.meta.clone() },
             lingering: 0,
         };
-        let rec = store::Record { info, launch: None, title_locked: true, transcript_path: None, was_running: false, aider_history: None };
+        let rec = store::Record { info, launch: None, title_locked: true, transcript_path: None, options_read: None, was_running: false, aider_history: None };
         let entry = self.insert(rec, OTHER_SCROLLBACK);
         *entry.spec.lock() = Some(spec.clone());
         *entry.redact.lock() = secrets;
@@ -1824,7 +1826,7 @@ impl Terminals {
             meta: if meta.is_null() { json!({}) } else { meta },
             lingering: 0,
         };
-        let rec = store::Record { info, launch: None, title_locked: true, transcript_path: None, was_running: false, aider_history: None };
+        let rec = store::Record { info, launch: None, title_locked: true, transcript_path: None, options_read: None, was_running: false, aider_history: None };
         self.insert(rec, AGENT_SCROLLBACK).info()
     }
 }

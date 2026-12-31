@@ -846,6 +846,294 @@ async fn an_ultracode_session_has_the_setting_keeps_it_when_restarted_and_starts
     }
 }
 
+/// What the user changes inside a session is what it comes back with, when Workbench starts again and
+/// on a restart: also what was written while nobody followed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_comes_back_with_the_options_its_user_left_it_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake_cli(dir.path(), "claude");
+    let log = dir.path().join("claude.log");
+    let home = dir.path().join("claude-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (state, _addr, pid) = served_with(dir.path(), &fake, |cfg| {
+        cfg.agents.providers.insert(
+            "claude".into(),
+            crate::config::global::ProviderConfig {
+                env: [("CLAUDE_CONFIG_DIR".to_string(), home.display().to_string()), ("FAKE_CLAUDE_LOG".to_string(), log.display().to_string())].into(),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    let t = &state.terminals;
+    let req = super::agent::AgentRequest {
+        project_id: pid.clone(),
+        name: Some("first name".into()),
+        model: Some("opus".into()),
+        effort: Some("max".into()),
+        permission_mode: Some("plan".into()),
+        ultracode: Some(true),
+        ..Default::default()
+    };
+    let s = t.spawn_agent(&state, req).await.unwrap();
+    let idle = || agent_of(&state, &s.id).state == AgentState::Idle;
+    wait_long("the session to start", 10, idle).await;
+    assert_eq!(log_lines(&log, "SETTINGS"), ["SETTINGS ultracode=True"]);
+
+    // Its transcript, as Claude Code writes it.
+    let transcript = super::transcript::transcript_path(&home, Path::new(&s.cwd), &agent_of(&state, &s.id).session_id);
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let write = |v: Value| {
+        use std::io::Write;
+        let mut v = v;
+        v["timestamp"] = json!(chrono::Utc::now().to_rfc3339());
+        writeln!(std::fs::OpenOptions::new().create(true).append(true).open(&transcript).unwrap(), "{v}").unwrap();
+    };
+    let said = |text: &str| json!({ "type": "user", "rowSource": "local", "message": { "role": "user", "content": format!("<local-command-stdout>{text}</local-command-stdout>") } });
+    let launch = || t.get(&s.id).unwrap().rec.lock().launch.clone().unwrap();
+    let args = |n: usize| log_lines(&log, "ARGS ")[n].clone();
+
+    write(json!({ "type": "user", "permissionMode": "acceptEdits", "message": { "role": "user", "content": "fix the parser" } }));
+    write(said("Ultracode off. Effort stays max."));
+    write(json!({ "type": "custom-title", "customTitle": "second name" }));
+    wait_long("the change to be seen", 10, || !launch().ultracode && launch().name.as_deref() == Some("second name")).await;
+    assert!(t.info(&s.id).unwrap().meta.get("ultracode").is_none(), "the badge goes with it");
+    assert_eq!(t.info(&s.id).unwrap().title, "second name", "the tab showed the name it was started with");
+    write(json!({ "type": "system", "subtype": "local_command", "content": "<command-name>/model</command-name>\n<command-args>sonnet</command-args>" }));
+    write(said("Set model to `Sonnet 5.6` and saved as your default for new sessions"));
+    wait_long("the model", 10, || launch().model.as_deref() == Some("sonnet")).await;
+    // `/effort low` while a turn runs: only the status line says so.
+    for e in ["max", "low"] {
+        t.apply_status(&s.id, &json!({ "effort": { "level": e }, "model": { "id": "claude-sonnet-5-6", "display_name": "M" } })).unwrap();
+    }
+    // A plan was approved: only the hooks after it say so. A subagent's mode is its own.
+    t.apply_hook(&s.id, &json!({ "hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode", "permission_mode": "auto" })).unwrap();
+    t.apply_hook(&s.id, &json!({ "hook_event_name": "PreToolUse", "tool_name": "Read", "permission_mode": "dontAsk", "agent_id": "a1" })).unwrap();
+
+    // Workbench starts again.
+    let restored = || async {
+        t.kill(&s.id).await.unwrap();
+        t.update(&t.get(&s.id).unwrap(), |r| {
+            r.was_running = true;
+            true
+        });
+        state.config.write().agents.restore_on_start = true;
+        super::agent::restore(state.clone()).await;
+    };
+    restored().await;
+    wait_long("the restored session", 10, || log_lines(&log, "ARGS ").len() == 2 && idle()).await;
+    assert_eq!(log_lines(&log, "SETTINGS")[1], "SETTINGS ultracode=False");
+    let a = args(1);
+    for want in ["ARGS --resume ", " --effort low", " --model sonnet", " --permission-mode auto", " --name second name"] {
+        assert!(a.contains(want), "{want:?} in {a}");
+    }
+
+    // Written after Workbench last looked, as in a crash.
+    t.kill(&s.id).await.unwrap();
+    write(said("Ultracode on (this session only): dynamic workflows on every task. Effort stays low."));
+    write(said("Effort level set to auto"));
+    t.restart(&state, &s.id).await.unwrap();
+    wait_long("the restart", 10, || log_lines(&log, "ARGS ").len() == 3 && idle()).await;
+    assert_eq!(log_lines(&log, "SETTINGS")[2], "SETTINGS ultracode=True");
+    assert!(!args(2).contains("--effort") && args(2).contains(" --permission-mode auto"), "{}", args(2));
+    assert_eq!(t.info(&s.id).unwrap().meta["ultracode"], true);
+
+    // A session of a Workbench that did not follow them: the first start already gets it right.
+    t.kill(&s.id).await.unwrap();
+    write(said("Ultracode off. Effort stays medium."));
+    t.update(&t.get(&s.id).unwrap(), |r| {
+        let l = r.launch.as_mut().unwrap();
+        (l.ultracode, l.ultracode_off, l.effort) = (true, false, Some("max".into()));
+        r.options_read = None;
+        true
+    });
+    restored().await;
+    wait_long("the older session", 10, || log_lines(&log, "ARGS ").len() == 4 && idle()).await;
+    assert_eq!(log_lines(&log, "SETTINGS")[3], "SETTINGS ultracode=False");
+    assert!(!args(3).contains("--effort"), "{}", args(3));
+    t.kill(&s.id).await.unwrap();
+}
+
+/// Codex: its rollout says what the session runs with now, and a restart starts it with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_session_comes_back_with_the_options_its_user_left_it_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake_cli(dir.path(), "codex");
+    let log = dir.path().join("codex.log");
+    let home = dir.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let codex = crate::config::global::ProviderConfig {
+        command: Some(fake.display().to_string()),
+        env: [("CODEX_HOME".to_string(), home.display().to_string()), ("FAKE_CODEX_LOG".to_string(), log.display().to_string())].into(),
+        ..Default::default()
+    };
+    let (state, pid) = provider_state(dir.path(), vec![("codex", codex)]).await;
+    let t = &state.terminals;
+    let start = |prompt: Option<&str>, mode: Option<&str>| super::agent::AgentRequest {
+        project_id: pid.clone(),
+        provider: Some("codex".into()),
+        permission_mode: mode.map(str::to_string),
+        prompt: prompt.map(str::to_string),
+        ..Default::default()
+    };
+    let s = t.spawn_agent(&state, start(Some("first task"), Some("never-ask"))).await.unwrap();
+    let entry = t.get(&s.id).unwrap();
+    let launch = || entry.rec.lock().launch.clone().unwrap();
+    let starts = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+    wait_long("the first turn", 20, || agent_of(&state, &s.id).last_message.as_deref() == Some("Done: first task")).await;
+    let sid = agent_of(&state, &s.id).session_id;
+    // The first turn asks (`on-request`) without naming a sandbox: no preset, and no model anybody chose.
+    assert_eq!((launch().permission_mode.as_deref(), launch().model, launch().effort), (Some("never-ask"), None, None));
+
+    let rollout = std::path::PathBuf::from(entry.rec.lock().transcript_path.clone().unwrap());
+    let write = |kind: &str, payload: Value| {
+        use std::io::Write;
+        let v = json!({ "timestamp": chrono::Utc::now().to_rfc3339(), "type": kind, "payload": payload });
+        writeln!(std::fs::OpenOptions::new().append(true).open(&rollout).unwrap(), "{v}").unwrap();
+    };
+    let applied = |thread: &str, model: &str, effort: &str, approval: &str, profile: &str, plan: &str| {
+        json!({ "type": "thread_settings_applied", "thread_id": thread, "thread_settings": {
+            "model": model, "model_provider_id": "openai", "reasoning_effort": effort, "approval_policy": approval, "approvals_reviewer": "user",
+            "permission_profile": { "type": "managed" }, "active_permission_profile": { "id": profile }, "cwd": "/x", "collaboration_mode": { "mode": plan, "settings": {} } } })
+    };
+    write("event_msg", applied(&sid, "gpt-next", "xhigh", "on-request", ":read-only", "default"));
+    wait_long("the change", 10, || launch().permission_mode.as_deref() == Some("read-only")).await;
+    assert_eq!((launch().model.as_deref(), launch().effort.as_deref()), (Some("gpt-next"), Some("xhigh")));
+    assert_eq!(agent_of(&state, &s.id).permission_mode.as_deref(), Some("read-only"));
+    assert!(!t.runs_unrestricted(&state, &s.id));
+    // Full access is no way for it to come back, but it is what the session may do now.
+    write("event_msg", applied(&sid, "gpt-next", "xhigh", "never", ":danger-full-access", "default"));
+    wait_long("full access", 10, || t.runs_unrestricted(&state, &s.id)).await;
+    assert_eq!((launch().permission_mode.as_deref(), launch().can_bypass), (Some("read-only"), false));
+
+    // Written after Workbench last looked: a turn that repeats what it began with, another thread's, plan mode.
+    t.kill(&s.id).await.unwrap();
+    write("event_msg", applied(&sid, "gpt-last", "low", "on-request", ":workspace", "default"));
+    write("turn_context", json!({ "cwd": "/x", "model": "gpt-stale", "effort": "high", "approval_policy": "never", "sandbox_policy": { "type": "workspace-write" } }));
+    write("event_msg", applied("0a297845-0000-4000-8000-000000000000", "gpt-other", "high", "on-request", ":read-only", "default"));
+    write("event_msg", applied(&sid, "gpt-last", "medium", "on-request", ":workspace", "plan"));
+    t.restart(&state, &s.id).await.unwrap();
+    wait_long("the restart", 10, || starts().len() == 2).await;
+    let a = starts()[1].clone();
+    assert!(a.starts_with("resume ") && a.contains(&sid), "{a}");
+    for want in ["--model gpt-last", "-c model_reasoning_effort=\"low\"", "--sandbox workspace-write --ask-for-approval on-request"] {
+        assert!(a.contains(want), "{want:?} in {a}");
+    }
+    assert_eq!(agent_of(&state, &s.id).permission_mode.as_deref(), Some("workspace-write"), "it no longer runs with full access");
+
+    // A session of a Workbench that did not follow them.
+    t.kill(&s.id).await.unwrap();
+    t.update(&entry, |r| {
+        let l = r.launch.as_mut().unwrap();
+        (l.model, l.effort, l.permission_mode) = (None, None, Some("never-ask".into()));
+        r.options_read = None;
+        true
+    });
+    t.restart(&state, &s.id).await.unwrap();
+    wait_long("the older session", 10, || starts().len() == 3).await;
+    assert_eq!(starts()[2], a);
+    t.kill(&s.id).await.unwrap();
+}
+
+/// Kimi Code restores its options itself: a restart passes none that would undo them. A conversation
+/// picked from the history starts with what was asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_kimi_session_keeps_the_options_kimi_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake_cli(dir.path(), "kimi");
+    let log = dir.path().join("kimi.log");
+    let home = dir.path().join("kimi-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let kimi = crate::config::global::ProviderConfig {
+        command: Some(fake.display().to_string()),
+        env: [("KIMI_CODE_HOME".to_string(), home.display().to_string()), ("FAKE_KIMI_LOG".to_string(), log.display().to_string())].into(),
+        ..Default::default()
+    };
+    let (state, pid) = provider_state(dir.path(), vec![("kimi", kimi)]).await;
+    let t = &state.terminals;
+    let starts = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+    let req = |resume: Option<String>| super::agent::AgentRequest {
+        project_id: pid.clone(),
+        provider: Some("kimi".into()),
+        model: Some("k2".into()),
+        permission_mode: Some("yolo".into()),
+        resume,
+        ..Default::default()
+    };
+    let s = t.spawn_agent(&state, req(None)).await.unwrap();
+    wait_long("the kimi id", 20, || agent_of(&state, &s.id).session_id.starts_with("session_")).await;
+    let sid = agent_of(&state, &s.id).session_id;
+    assert!(starts()[0].starts_with("--model k2 --yolo"), "{:?}", starts());
+    t.kill(&s.id).await.unwrap();
+    t.restart(&state, &s.id).await.unwrap();
+    wait_long("the restart", 10, || starts().len() == 2).await;
+    assert!(starts()[1].starts_with(&format!("--session {sid}")) && !starts()[1].contains("--model") && !starts()[1].contains("--yolo"), "{:?}", starts());
+    t.kill(&s.id).await.unwrap();
+    t.close(&state, &s.id, true).await.unwrap();
+    let again = t.spawn_agent(&state, req(Some(sid.clone()))).await.unwrap();
+    wait_long("the picked conversation", 10, || starts().len() == 3).await;
+    assert!(starts()[2].starts_with(&format!("--session {sid} --model k2 --yolo")), "{:?}", starts());
+    t.kill(&again.id).await.unwrap();
+}
+
+/// Gemini CLI and Aider say what changed only on their screens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gemini_and_aider_sessions_come_back_with_what_their_screens_showed() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("gemini-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let logs = [dir.path().join("gemini.log"), dir.path().join("aider.log")];
+    let provider = |cli: &str, env: &[(&str, &Path)]| crate::config::global::ProviderConfig {
+        command: Some(fake_cli(dir.path(), cli).display().to_string()),
+        env: env.iter().map(|(k, v)| (k.to_string(), v.display().to_string())).collect(),
+        ..Default::default()
+    };
+    let gemini = provider("gemini", &[("GEMINI_CLI_HOME", &home), ("FAKE_GEMINI_LOG", &logs[0])]);
+    let aider = provider("aider", &[("FAKE_AIDER_LOG", &logs[1])]);
+    let (state, pid) = provider_state(dir.path(), vec![("gemini", gemini), ("aider", aider)]).await;
+    let t = &state.terminals;
+    let start = |p: &str, model: &str, mode: Option<&str>| super::agent::AgentRequest {
+        project_id: pid.clone(),
+        provider: Some(p.into()),
+        model: Some(model.into()),
+        permission_mode: mode.map(str::to_string),
+        ..Default::default()
+    };
+    let g = t.spawn_agent(&state, start("gemini", "gemini-2.5-pro", Some("auto_edit"))).await.unwrap();
+    let a = t.spawn_agent(&state, start("aider", "first", None)).await.unwrap();
+    let launch = |id: &str| t.get(id).unwrap().rec.lock().launch.clone().unwrap();
+    for id in [&g.id, &a.id] {
+        wait_long("idle", 20, || agent_of(&state, id).state == AgentState::Idle).await;
+    }
+    let gid = g.id.as_str();
+    let show = |row: &'static str, model: &'static str| async move {
+        t.write(gid, format!("show {row}|{model}\r").as_bytes()).unwrap();
+        wait_long("the screen", 10, || t.screen_text(gid, 30).is_some_and(|s| s.contains(row) && s.contains(model))).await;
+        // Two looks.
+        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    };
+    show("auto-accept edits Shift+Tab to plan", "gemini-2.5-pro").await;
+    // Out of quota, it goes on with another model: nobody chose that. The mode is the user's.
+    show("Shift+Tab to accept edits", "gemini-2.5-flash").await;
+    assert_eq!((launch(&g.id).permission_mode.as_deref(), launch(&g.id).model.as_deref()), (Some("default"), Some("gemini-2.5-pro")));
+    assert_eq!(agent_of(&state, &g.id).permission_mode.as_deref(), Some("default"));
+    show("YOLO Ctrl+Y", "gemini-2.5-flash").await;
+    assert_eq!(launch(&g.id).permission_mode.as_deref(), Some("default"), "never what the user did not start it with");
+
+    t.write(&a.id, b"/model better\r").unwrap();
+    wait_long("aider's model", 10, || launch(&a.id).model.as_deref() == Some("better")).await;
+    t.write(&a.id, b"/reasoning-effort high\r").unwrap();
+    wait_long("aider's effort", 10, || launch(&a.id).effort.as_deref() == Some("high")).await;
+
+    for (id, log, args) in [(&g.id, &logs[0], "--model gemini-2.5-pro --approval-mode default"), (&a.id, &logs[1], "--model better --reasoning-effort high")] {
+        t.kill(id).await.unwrap();
+        t.restart(&state, id).await.unwrap();
+        wait_long("the restart", 10, || log_lines(log, "--").len() == 2).await;
+        assert!(log_lines(log, "--")[1].contains(args), "{args:?} in {:?}", log_lines(log, "--"));
+        t.kill(id).await.unwrap();
+    }
+}
+
 /// What `GET /api/agents/defaults` tells the new-session form of an avatar, per provider:
 /// `(id, supports.avatar, avatarVia, avatarViaContainer)`.
 async fn avatar_defaults(addr: SocketAddr, token: &str, pid: &str) -> [(String, Value, Value, Value); 6] {
