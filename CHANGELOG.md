@@ -13,6 +13,24 @@
   served. Existing scopes keep the `_shared/report.css` and `report.js` they have: delete them
   to get the new ones.
 
+## 0.27.1 - 2026-12-31
+
+Agent sessions keep the options you change inside them. See "Options you change inside a session" in
+`docs/agents.md` for the limits.
+
+- **Claude Code sessions come back as you left them:** effort, ultracode, the model, the permission mode and the
+  name you changed inside a session survive a restart of the session, of Workbench and of the computer, and a move
+  to another account. Before, a session started with ultracode had it on again after every restart. Sessions
+  already running when you update are included. The Ultracode badge follows the switch.
+- **Codex** comes back with the model, effort and permission preset you switched to, **Gemini CLI** with the
+  approval mode and model, **Aider** with the model and reasoning effort. **Kimi Code** restores its own, and a
+  restart no longer overrides them. These follow the CLIs' published source and were not tried with the CLIs
+  themselves.
+- A mode that never asks (`bypassPermissions`, Codex's full access, YOLO) comes back only in a session you
+  started with it.
+- Gemini CLI has a new permission choice, **Ask**, which asks before edits and commands whatever its settings
+  say.
+
 ## 0.27.0 - 2026-12-17
 
 Workbench's browser fills pages with the passwords, usernames and addresses saved in your Chrome (see "Saved

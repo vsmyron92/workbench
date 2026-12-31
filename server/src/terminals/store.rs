@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::TerminalInfo;
 
-/// How an agent session is (re)launched. Never holds secrets.
+/// How an agent session is (re)launched: what it was started with, and what the user changed
+/// inside the session since (`options`). Never holds secrets.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgentLaunch {
@@ -30,6 +31,14 @@ pub struct AgentLaunch {
     /// Claude Code's ultracode: Claude plans a workflow of subagents for each substantive task, at the
     /// session's effort level (`"ultracode": true` in the session's settings). Costs far more tokens.
     pub ultracode: bool,
+    /// The user switched ultracode off inside the session: said explicitly at the next start, since a
+    /// setting of the user's own could switch it on again. (Off otherwise is just not asking for it.)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ultracode_off: bool,
+    /// The user started the session in a mode that never asks and has left that mode since: they can
+    /// go back to it, as within one process (`--allow-dangerously-skip-permissions`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_bypass: bool,
     /// The session was started with the Avatar option (`meta.avatar`): the avatar slice makes its
     /// record from that. Whether it has an avatar now is that record's to say (`avatar::active`: a
     /// device may have given it one later, or turned it off), never this.
@@ -50,6 +59,10 @@ pub struct Record {
     /// tailer and resume.
     #[serde(default)]
     pub transcript_path: Option<String>,
+    /// Where to read on for changes of `launch` at the next start: Claude Code: how far the transcript was
+    /// read; Codex: where this process began in its rollout (what it says first is what to compare with).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_read: Option<super::options::ReadTo>,
     /// The process was running when Workbench stopped (restore candidates).
     #[serde(default)]
     pub was_running: bool,

@@ -284,6 +284,7 @@ const KIMI_MODES: &[PermissionPreset] = &[
 /// `gemini --help` (0.61.0): `--approval-mode default|auto_edit|yolo|plan`. Without a
 /// preset Gemini's own default (it asks) applies.
 const GEMINI_MODES: &[PermissionPreset] = &[
+    preset("default", "Ask", "Ask before edits and commands", false, &["--approval-mode", "default"]),
     preset("auto_edit", "Auto-approve edits", "File edits run without asking; commands still ask", false, &["--approval-mode", "auto_edit"]),
     preset("plan", "Plan mode", "Read-only", false, &["--approval-mode", "plan"]),
     preset("yolo", "YOLO", "Every tool runs without asking (dangerous)", true, &["--approval-mode", "yolo"]),
@@ -874,7 +875,8 @@ pub fn aider_history_path(cwd: &std::path::Path) -> (PathBuf, Option<PathBuf>) {
     }
 }
 
-/// The Aider command line (`aider --help`, 0.86.2): `--model`, `--yes-always`, and
+/// The Aider command line (`aider --help`, 0.86.2): `--model`, `--reasoning-effort` (only once set
+/// inside the session, `options`), `--yes-always`, and
 /// `--restore-chat-history` when a restarted session restores what Aider wrote for it
 /// (`aider_restores`; Aider has no session ids). The initial prompt is pasted
 /// (`--message` would exit after it).
@@ -886,6 +888,10 @@ pub fn aider_argv(command: &str, restore: bool, a: &LaunchArgs) -> Vec<String> {
     if let Some(m) = a.model {
         v.push("--model".into());
         v.push(m.to_string());
+    }
+    if let Some(e) = a.effort {
+        v.push("--reasoning-effort".into());
+        v.push(e.to_string());
     }
     if let Some(p) = a.permission {
         v.extend(p.args.iter().map(|s| s.to_string()));

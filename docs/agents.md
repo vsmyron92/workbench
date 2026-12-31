@@ -130,8 +130,41 @@ uses far more tokens, so a usage limit comes sooner, and it needs dynamic workfl
 account and a model that takes `xhigh` effort (Claude Code leaves it off otherwise). Workbench turns
 it on with `"ultracode": true` in the session's own settings, so the Effort choice is untouched, a
 restart or a move to another Claude account keeps it, and the session's tab and card show an
-**Ultracode** badge. A session never starts another one in ultracode: that is your choice for each
+**Ultracode** badge. Switch it in the session with `/effort ultracode` and `/effort ultracode off`; the
+badge follows. A session never starts another one in ultracode: that is your choice for each
 session.
+
+**Options you change inside a session stay changed.** In a Claude Code session, effort, ultracode, the
+model, the permission mode and the session's name are kept as you last left them, and a restart, a
+restart of Workbench or of the computer, or a move to another account starts the session with those.
+The limits:
+
+- A permission mode changed with Shift+Tab is known from your next prompt on, or when the session ends
+  regularly (not in a crash). So is a `/model` typed while a turn is running, but from then on only if
+  the session was started without a model of its own.
+- A mode that never asks (`bypassPermissions`) comes back only in a session you started with it.
+- Remote Control and folders added with `/add-dir` in the session are not followed.
+- On a model server of your own or a hosted API, the model stays the one the session was started with.
+- In a dev container only ultracode and the permission mode are followed.
+- An account on another service's API keeps its own model and effort when a session moves there, and
+  after `/effort auto` a move starts with the effort configured for the new account.
+
+The other CLIs:
+
+- **Codex:** the model, the effort and the permission preset, also when the session moves to another
+  account. **Full access** chosen inside the session comes back only if you started the session with it
+  (**Bypass approvals and sandbox**). A permission profile of your own is not followed, nor is anything in a
+  dev container.
+- **Kimi Code** restores its model, effort, permission and plan mode itself, and a restart leaves them
+  alone. A move to another account starts with the options of the first start, and so does a session in a dev
+  container, where each start is a new one.
+- **Gemini CLI:** the approval mode, and the model you pick with `/model`. Workbench reads both from Gemini's
+  screen, so they are missed with its footer hidden or in its minimal view. **YOLO** comes back only if you
+  started with it.
+- **Aider:** the model and the reasoning effort, from `/model` and `/reasoning-effort`, read from its screen.
+
+These four follow the CLIs' published source (Codex 0.157 and 0.180, Kimi Code 2.1 and 2.12, Gemini CLI 0.61
+and 0.74, Aider 0.86); they were not tried with the CLIs themselves.
 
 **Avatar** (New session › options, after Ultracode, every CLI): the session gets a live avatar, a
 small animated character that it draws itself and that walks about the workspace window, says the

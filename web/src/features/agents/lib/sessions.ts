@@ -263,12 +263,12 @@ export function formatTokens(n: number): string {
   return String(Math.round(n))
 }
 
-/** A session started with Claude Code's ultracode says so on its tab and card: it spends far more tokens. */
+/** A session with Claude Code's ultracode on (at its start, or switched on in it) says so on its tab and card: it spends far more tokens. */
 export function ultracodeNote(t: TerminalInfo | null | undefined): { label: string; title: string } | null {
   if (t?.meta?.ultracode !== true) return null
   return {
     label: 'Ultracode',
-    title: 'Started with ultracode: Claude plans a workflow of subagents for each substantive task, which uses far more tokens. Claude Code leaves it off when the model cannot take xhigh effort or workflows are off for your account.',
+    title: 'Ultracode is on: Claude plans a workflow of subagents for each substantive task, which uses far more tokens. Claude Code leaves it off when the model cannot take xhigh effort or workflows are off for your account.',
   }
 }
 

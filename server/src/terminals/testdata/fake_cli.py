@@ -43,11 +43,13 @@
 #   the slug comes from projects.json. FAKE_GEMINI_LAZY=1 writes it at the first turn
 #   instead of at startup. An input line `run <cmd>` shows Gemini's tool confirmation
 #   until 1 (allow) or 3 (no) is typed; any other line is a turn of FAKE_GEMINI_TURN_SECS
-#   (default 1) seconds.
+#   (default 1) seconds. An input line `show <mode row>|<model>` draws the lower part of its
+#   screen: the approval mode above the input box and the model in the footer.
 # aider: aider (0.86.2). It logs its arguments to $FAKE_AIDER_LOG, prints aider's prompt,
 #   and asks `Run shell command? (Y)es/(N)o [Yes]:` for an input line starting with `!`;
 #   any other line is a short turn, which it appends to `.aider.chat.history.md` (as aider
-#   does, here in its directory). Every line sent at its prompt is logged as `LINE <line>`.
+#   does, here in its directory). `/model <name>` and `/reasoning-effort <level>` announce the
+#   model as aider does. Every line sent at its prompt is logged as `LINE <line>`.
 #   `--restore-chat-history` prints the first line of that file.
 
 import datetime
@@ -578,6 +580,14 @@ def gemini(args):
         line = line.replace("\r", "")
         if not line:
             continue
+        if line.startswith("show "):
+            row, model = line[5:].split("|")
+            rule = "─" * 60
+            out(
+                f"\033[2J\033[H✦ Hello\n\n{rule}\n {row}\n{'▄' * 60}\n >   Type your message or @path/to/file\n{'▀' * 60}\n"
+                f" workspace (/directory)     sandbox        /model              context\n ~/proj                     no sandbox     {model}      14% used"
+            )
+            continue
         if path is None:
             create()
         append(path, dumps({"id": "u", "timestamp": iso(), "type": "user", "content": [{"text": line}]}) + "\n")
@@ -623,6 +633,7 @@ def aider(args):
             first = ""
         out(f"Restored previous conversation history: {first}\n")
     out("Aider v0.86.2 (fake)\nGit repo: .git\n\n> ")
+    model, effort = "first", ""
     while (line := term.line()) is not None:
         line = line.replace("\r", "")
         if not line:
@@ -633,6 +644,13 @@ def aider(args):
             out(f"{line[1:]}\nRun shell command? (Y)es/(N)o/(D)on't ask again [Yes]: ")
             yn = (term.line() or "").replace("\r", "")
             log("FAKE_AIDER_LOG", f"CONFIRM {yn}")
+        elif line.startswith(("/model ", "/reasoning-effort ")):
+            value = line.split(" ", 1)[1]
+            if line.startswith("/model "):
+                model, effort = value, ""
+            else:
+                effort = value
+            out(f"Aider v0.86.2\nMain model: {model} with diff edit format{', reasoning ' + effort if effort else ''}\nWeak model: small\nGit repo: .git with 1 files\n")
         else:
             for i in range(1, 9):
                 out(f"Tokens: {i} sent\n")
