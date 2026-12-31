@@ -194,6 +194,5 @@ For how it is built (the slices, contracts, events and the full security model),
 [the architecture](docs/ARCHITECTURE.md). To work on Workbench itself, open the
 repository in its dev container (`.devcontainer/`).
 
-Workbench is under the MIT license. Its Workspace feature adapts code from
-[Mr. Mak Workspace](https://github.com/witnesstodark/mr-mak-workspace) (MIT); see
-[third-party notices](THIRD_PARTY_NOTICES.md).
+Workbench is under the MIT license. Reports can draw charts with Chart.js (MIT), and the
+Windows release archive also ships Microsoft's ConPTY files; see [third-party notices](THIRD_PARTY_NOTICES.md).

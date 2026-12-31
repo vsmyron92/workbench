@@ -1,196 +1,357 @@
-//! Sandboxed card content: `GET /view/{grant}/{*path}`.
+//! The sandboxed content server: card files at `/view/{grant}/{*path}`.
 //!
-//! Reports are untrusted HTML (agents and repositories write them) and run scripts,
-//! so they must never execute with Workbench's origin: that origin can spawn shells.
-//! Every response here carries `Content-Security-Policy: sandbox …` without
-//! `allow-same-origin`, so a report (in our iframe, or opened in a tab) gets an opaque
-//! origin: no Workbench cookies, no readable `/api` responses, no access to the parent.
-//!
-//! The path is public (the guard lets non-`/api` paths through); the capability is
-//! the grant: a random token minted by an authenticated call, scoped to one card
-//! folder (plus the scope's `_shared/` assets, so `../_shared/report.css` resolves),
-//! valid for 12 hours, kept in memory. Dotfiles and credential names are never
-//! served, and paths are resolved with symlink containment.
-//!
-//! Popups a report opens stay in the sandbox (no `allow-popups-to-escape-sandbox`):
-//! an escaped popup would be a normal page that keeps `opener`, and one opened on
-//! Workbench's own origin would run the app there (`/#wbk=…` replaces the stored
-//! device key). External links still open normally: the prelude hands them to the
-//! framing Workbench page, which opens them with `noopener` (`HtmlView`), and a
-//! report shown in a tab of its own follows them in that tab.
-//!
-//! HTML gets a small prelude (dark scrollbars, external links as above), adapted
-//! from Mr. Mak Workspace (MIT), `desktop/service/report-chrome.mjs`.
+//! Card files are written by agents and repositories, so they are untrusted, and an
+//! HTML report may run scripts. They must never run with Workbench's origin, which can
+//! start shells. So:
+//! * the path is public (the auth guard covers `/api` only) and an unguessable grant
+//!   token is the capability: one card folder plus the scope's `_shared/`, 12 hours;
+//! * every response, errors included, carries [`CSP`]. Its sandbox has no
+//!   `allow-same-origin`, so a report gets an opaque origin: no Workbench cookies, no
+//!   readable `/api`, no access to the parent page;
+//! * dotfiles and credential names are refused and paths resolve with symlink
+//!   containment;
+//! * HTML gets [`PRELUDE`] inserted (a dark default look, external links handed to
+//!   Workbench), everything else is streamed as is, with byte ranges.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 
 use super::store;
 use crate::app::AppState;
 use crate::util;
 
-pub const GRANT_TTL_MS: i64 = 12 * 3600 * 1000;
-/// A grant with less than this left is not handed out again.
-const REUSE_MIN_LEFT_MS: i64 = 3600 * 1000;
+/// How long a grant works.
+pub const GRANT_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+/// A grant is handed out again while it has more than this left.
+const REUSE_LEFT_MS: i64 = 60 * 60 * 1000;
+/// Live grants kept at most (the one expiring soonest makes room).
 const MAX_GRANTS: usize = 4096;
-/// How much of an HTML file is searched for `<head>`.
-const SNIFF_BYTES: usize = 64 * 1024;
+/// Bytes of an HTML file searched for the place of the prelude.
+const SNIFF: usize = 64 * 1024;
+/// Streaming chunk size.
+const CHUNK: usize = 64 * 1024;
 
-/// Sent with every response, including errors.
+/// Sent with every response. Scripts may run and open popups (which stay sandboxed:
+/// no `allow-popups-to-escape-sandbox`, whose popups keep `opener` and could run
+/// Workbench on a URL the report chose), downloads work, and the page may load only
+/// from its own server, inline, `data:` and `blob:`. No `allow-same-origin`, no
+/// `allow-top-navigation`.
 pub const CSP: &str = "sandbox allow-scripts allow-popups allow-downloads; default-src 'self' 'unsafe-inline' data: blob:";
 
+/// Inserted into every UTF-8 HTML file, as early in `<head>` as it can go.
+///
+/// * A dark default: color scheme, background, text and thin scrollbars, at zero
+///   specificity (`:where`), so any rule of the report's own wins.
+/// * External links: a click (or middle click) on an http(s) link to another origin
+///   is posted to Workbench (`{type: 'workbench:open-link', href}`, handled by the
+///   web app's `HtmlView`) when the report is framed; in a tab of its own the link
+///   simply opens in that tab, because a popup from a sandboxed page stays sandboxed.
+/// * Live data: `workbench.query` (`assets/prelude-query.js`) asks the framing page.
 pub const PRELUDE: &str = concat!(
-    "<meta name=\"color-scheme\" content=\"dark\"><style data-workbench-chrome>",
-    "html{color-scheme:dark;background-color:#1e1f22;color:#dfe1e5}",
-    "html,body,body *{scrollbar-color:#4e5157 #1e1f22;scrollbar-width:thin}",
-    "::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:#1e1f22}",
-    "::-webkit-scrollbar-thumb{background:#4e5157;border:2px solid #1e1f22;border-radius:6px}",
-    "</style><script data-workbench-links>(()=>{const framed=window.parent!==window;const route=e=>{",
-    "const a=e.target.closest&&e.target.closest('a[href]');",
-    "if(!a||a.hasAttribute('download')||e.defaultPrevented)return;let u;try{u=new URL(a.href,location.href)}catch{return}",
-    "if(!['http:','https:'].includes(u.protocol)||u.origin===location.origin)return;",
-    "if(framed){e.preventDefault();parent.postMessage({type:'workbench:open-link',href:u.href},'*')}",
-    "else{a.target='_self'}};document.addEventListener('click',route,true);",
-    "document.addEventListener('auxclick',route,true)})();</script>",
+    r#"<meta name="color-scheme" content="dark">"#,
+    r#"<style data-workbench-chrome>"#,
+    ":where(html){background:#1e1f22;color:#dfe1e5;scrollbar-color:#4e5157 transparent}",
+    ":where(*){scrollbar-width:thin}",
+    "::-webkit-scrollbar{width:10px;height:10px}",
+    "::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}",
+    "::-webkit-scrollbar-thumb{background:#4e5157;border:2px solid transparent;border-radius:8px;background-clip:padding-box}",
+    "</style>",
+    r#"<script data-workbench-chrome>"#,
+    "(function(){",
+    "function follow(e){",
+    "if(e.defaultPrevented||(e.type==='auxclick'&&e.button!==1))return;",
+    "var t=e.target,a=t&&t.closest?t.closest('a[href]'):null;",
+    "if(!a||a.hasAttribute('download'))return;",
+    "var u;try{u=new URL(a.getAttribute('href'),document.baseURI)}catch(_){return}",
+    "if((u.protocol!=='http:'&&u.protocol!=='https:')||u.origin===location.origin)return;",
+    "if(window.parent!==window){e.preventDefault();window.parent.postMessage({type:'workbench:open-link',href:u.href},'*')}",
+    "else{a.setAttribute('target','_self')}",
+    "}",
+    "document.addEventListener('click',follow,true);",
+    "document.addEventListener('auxclick',follow,true);",
+    "})();",
+    "</script>",
     "<script data-workbench-query>",
     include_str!("assets/prelude-query.js"),
-    "</script>"
+    "</script>",
 );
 
-#[derive(Clone)]
+const NOT_FOUND: &str = "not found";
+const EXPIRED: &str = "This link has expired. Reopen the card in Workbench.";
+const PRIVATE: &str = "Private files are not served.";
+const ESCAPES: &str = "Links that leave the card folder are not served.";
+const UNREADABLE: &str = "cannot read this file";
+
+// ---------------------------------------------------------------- grants
+
 struct Grant {
-    /// The directory holding card folders (a scope dir, or a repository's `workspace/`).
+    /// The directory holding card folders (a scope's, or a repository's `workspace/`).
     root: PathBuf,
     folder: String,
-    expires_ms: i64,
+    expires: i64,
 }
 
+/// Grant tokens → what they open. In memory only: a restart ends every grant.
 #[derive(Default)]
 pub struct Grants {
-    map: Mutex<HashMap<String, Grant>>,
+    live: Mutex<HashMap<String, Grant>>,
 }
 
 impl Grants {
-    /// A grant for one card folder under `root`: an existing one with time left, or a
-    /// new one. Returns the token and its expiry (ms).
+    /// A token for `root/folder` (plus `root/_shared`) and when it expires, in ms. A
+    /// token that still has over an hour left is reused, so card URLs stay stable.
     pub fn mint(&self, root: &Path, folder: &str) -> (String, i64) {
-        let now = util::now_ms();
-        let mut map = self.map.lock();
-        map.retain(|_, g| g.expires_ms > now);
-        if let Some((t, g)) = map.iter().find(|(_, g)| g.root == root && g.folder == folder && g.expires_ms - now > REUSE_MIN_LEFT_MS) {
-            return (t.clone(), g.expires_ms);
+        self.mint_at(root, folder, util::now_ms())
+    }
+
+    fn mint_at(&self, root: &Path, folder: &str, now: i64) -> (String, i64) {
+        let mut live = self.live.lock();
+        live.retain(|_, g| g.expires > now);
+        if let Some((token, g)) = live.iter().find(|(_, g)| g.folder == folder && g.root == root && g.expires - now > REUSE_LEFT_MS) {
+            return (token.clone(), g.expires);
         }
-        if map.len() >= MAX_GRANTS {
-            if let Some(oldest) = map.iter().min_by_key(|(_, g)| g.expires_ms).map(|(t, _)| t.clone()) {
-                map.remove(&oldest);
+        if live.len() >= MAX_GRANTS {
+            if let Some(soonest) = live.iter().min_by_key(|(_, g)| g.expires).map(|(t, _)| t.clone()) {
+                live.remove(&soonest);
             }
         }
         let token = util::random_token(24);
-        let expires_ms = now + GRANT_TTL_MS;
-        map.insert(token.clone(), Grant { root: root.to_path_buf(), folder: folder.to_string(), expires_ms });
-        (token, expires_ms)
+        let expires = now + GRANT_TTL_MS;
+        live.insert(token.clone(), Grant { root: root.to_path_buf(), folder: folder.to_string(), expires });
+        (token, expires)
     }
 
-    fn get(&self, token: &str) -> Option<Grant> {
-        let g = self.map.lock().get(token).cloned()?;
-        (g.expires_ms > util::now_ms()).then_some(g)
+    /// The root and card folder of a grant that has not expired.
+    fn lookup(&self, token: &str) -> Option<(PathBuf, String)> {
+        let now = util::now_ms();
+        self.live.lock().get(token).filter(|g| g.expires > now).map(|g| (g.root.clone(), g.folder.clone()))
     }
 
     #[cfg(test)]
     fn expire_all(&self) {
-        for g in self.map.lock().values_mut() {
-            g.expires_ms = 0;
+        for g in self.live.lock().values_mut() {
+            g.expires = 0;
         }
     }
 }
 
-/// Security headers on every `/view` response.
-fn harden(h: &mut HeaderMap) {
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    // A sandboxed report has an opaque origin, so its own module scripts, fonts and
-    // fetches of files in its folder are cross-origin requests. The grant is the
-    // capability; no credentials are ever honoured here.
-    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+// ---------------------------------------------------------------- handlers
+
+/// `/view`, `/view/`, `/view/{grant}` and `/view/{grant}/`: nothing to serve.
+pub async fn view_root() -> Response {
+    plain(StatusCode::NOT_FOUND, NOT_FOUND)
 }
 
-fn plain(status: StatusCode, msg: &'static str) -> Response {
-    let mut r = (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], msg).into_response();
-    harden(r.headers_mut());
-    r
+/// `/view/{grant}/{*path}`.
+pub async fn view(State(state): State<AppState>, params: Result<UrlPath<(String, String)>, PathRejection>, headers: HeaderMap) -> Response {
+    // A path that does not decode (bad percent-encoding) is answered like any other miss.
+    let Ok(UrlPath((token, path))) = params else { return plain(StatusCode::NOT_FOUND, NOT_FOUND) };
+    let Some((root, folder)) = state.workspace.grants.lookup(&token) else { return plain(StatusCode::NOT_FOUND, EXPIRED) };
+    let rel = match check_path(&path, &folder) {
+        Ok(rel) => rel,
+        Err(Refusal::Private) => return plain(StatusCode::FORBIDDEN, PRIVATE),
+        Err(Refusal::Outside) => return plain(StatusCode::NOT_FOUND, NOT_FOUND),
+    };
+    let abs = match util::paths::resolve_in_root(&root, &rel) {
+        Ok(abs) => abs,
+        Err(_) => return plain(StatusCode::FORBIDDEN, ESCAPES),
+    };
+    let (file, len) = match open(&abs).await {
+        Ok(opened) => opened,
+        Err(resp) => return resp,
+    };
+    if is_html(&abs) { send_html(file, len, &abs).await } else { send_file(file, len, &abs, &headers).await }
 }
 
-/// Why a `/view` path is refused.
 #[derive(Debug, PartialEq)]
 enum Refusal {
-    NotFound,
-    Forbidden,
+    /// 403: a private name, `..`, or characters no card path has.
+    Private,
+    /// 404: not inside the grant's card folder or `_shared/`.
+    Outside,
 }
 
-/// Validate the path under a grant: its first segment must be the granted folder
-/// or `_shared`; no `..`, dotfiles or credential names anywhere.
-fn check_view_path(grant_folder: &str, path: &str) -> Result<String, Refusal> {
+/// Normalise a requested path (relative to the grant's root) and check it stays in
+/// the grant: the card folder or `_shared/`, and a file below it.
+fn check_path(path: &str, folder: &str) -> Result<String, Refusal> {
     if path.contains(['\0', '\\']) {
-        return Err(Refusal::Forbidden);
+        return Err(Refusal::Private);
     }
     let mut parts = vec![];
     for seg in path.split('/') {
         match seg {
             "" | "." => {}
-            ".." => return Err(Refusal::Forbidden),
-            s if store::is_private_name(s) => return Err(Refusal::Forbidden),
+            ".." => return Err(Refusal::Private),
+            s if store::is_private_name(s) => return Err(Refusal::Private),
             s => parts.push(s),
         }
     }
     match parts.first() {
-        Some(first) if (*first == grant_folder || *first == store::SHARED_DIR) && parts.len() > 1 => Ok(parts.join("/")),
-        _ => Err(Refusal::NotFound),
+        Some(first) if parts.len() > 1 && (*first == folder || *first == store::SHARED_DIR) => Ok(parts.join("/")),
+        _ => Err(Refusal::Outside),
     }
 }
 
-pub async fn view_root() -> Response {
-    plain(StatusCode::NOT_FOUND, "not found")
+/// Open a regular file and take its length. Anything that is not one (a folder, a
+/// FIFO an agent left behind) is not found.
+async fn open(abs: &Path) -> Result<(tokio::fs::File, u64), Response> {
+    let md = tokio::fs::metadata(abs).await.map_err(|e| io_failure(abs, e))?;
+    if !md.is_file() {
+        return Err(plain(StatusCode::NOT_FOUND, NOT_FOUND));
+    }
+    let file = tokio::fs::File::open(abs).await.map_err(|e| io_failure(abs, e))?;
+    Ok((file, md.len()))
 }
 
-pub async fn view(State(state): State<AppState>, UrlPath((token, path)): UrlPath<(String, String)>, headers: HeaderMap) -> Response {
-    let Some(grant) = state.workspace.grants.get(&token) else {
-        return plain(StatusCode::NOT_FOUND, "This link has expired. Reopen the card in Workbench.");
-    };
-    let rel = match check_view_path(&grant.folder, &path) {
-        Ok(r) => r,
-        Err(Refusal::NotFound) => return plain(StatusCode::NOT_FOUND, "not found"),
-        Err(Refusal::Forbidden) => return plain(StatusCode::FORBIDDEN, "Private files are not served."),
-    };
-    let abs = match util::paths::resolve_in_root(&grant.root, &rel) {
-        Ok(p) => p,
-        Err(_) => return plain(StatusCode::FORBIDDEN, "Links that leave the card folder are not served."),
-    };
-    let mut resp = match serve(&abs, &headers).await {
-        Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return plain(StatusCode::NOT_FOUND, "not found"),
-        Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => return plain(StatusCode::NOT_FOUND, "not found"),
-        Err(e) => {
-            tracing::debug!("workspace view: {e}");
-            return plain(StatusCode::INTERNAL_SERVER_ERROR, "cannot read this file");
+fn io_failure(abs: &Path, e: std::io::Error) -> Response {
+    match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => plain(StatusCode::NOT_FOUND, NOT_FOUND),
+        _ => {
+            tracing::debug!("workspace view: cannot read {}: {e}", abs.display());
+            plain(StatusCode::INTERNAL_SERVER_ERROR, UNREADABLE)
+        }
+    }
+}
+
+fn is_html(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
+/// Any file but HTML: streamed, one byte range honoured.
+async fn send_file(mut file: tokio::fs::File, len: u64, abs: &Path, headers: &HeaderMap) -> Response {
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map_or(RangeSpec::Full, |h| parse_range(h, len));
+    let (status, start, count) = match range {
+        RangeSpec::Full => (StatusCode::OK, 0, len),
+        RangeSpec::Partial(start, end) => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
+        RangeSpec::Unsatisfiable => {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            let h = resp.headers_mut();
+            h.insert(header::CONTENT_RANGE, value(&format!("bytes */{len}")));
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            return harden(resp);
         }
     };
-    harden(resp.headers_mut());
+    if start > 0 {
+        if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
+            return io_failure(abs, e);
+        }
+    }
+    let mut resp = Response::new(Body::from_stream(ReaderStream::with_capacity(file.take(count), CHUNK)));
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, value(&content_type(abs)));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(count));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if status == StatusCode::PARTIAL_CONTENT {
+        h.insert(header::CONTENT_RANGE, value(&format!("bytes {start}-{}/{len}", start + count - 1)));
+    }
+    harden(resp)
+}
+
+/// An HTML file, always whole: its first bytes, the prelude at [`prelude_offset`], the
+/// rest of those bytes, then the rest of the file, streamed. UTF-16 goes out untouched,
+/// labelled without a charset so its BOM decides.
+async fn send_html(mut file: tokio::fs::File, len: u64, abs: &Path) -> Response {
+    let mut head = Vec::with_capacity(len.min(SNIFF as u64) as usize);
+    if let Err(e) = (&mut file).take(SNIFF as u64).read_to_end(&mut head).await {
+        return io_failure(abs, e);
+    }
+    let rest = len.saturating_sub(head.len() as u64);
+    let head = Bytes::from(head);
+    let (lead, content_type) = match prelude_offset(&head) {
+        Some(at) => (vec![head.slice(..at), Bytes::from_static(PRELUDE.as_bytes()), head.slice(at..)], "text/html; charset=utf-8"),
+        None => (vec![head], "text/html"),
+    };
+    let length = lead.iter().map(|b| b.len() as u64).sum::<u64>() + rest;
+    let lead = futures::stream::iter(lead.into_iter().filter(|b| !b.is_empty()).map(Ok::<Bytes, std::io::Error>));
+    let body = Body::from_stream(lead.chain(ReaderStream::with_capacity(file.take(rest), CHUNK)));
+    let mut resp = Response::new(body);
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    harden(resp)
+}
+
+fn value(s: &str) -> HeaderValue {
+    HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+}
+
+/// The headers every `/view` response carries. `Access-Control-Allow-Origin: *`
+/// because the sandboxed page has an opaque origin: fetching a file of its own folder,
+/// a module script or a font is a cross-origin request to it. The grant is the
+/// capability; credentials are never honoured.
+fn harden(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
 }
 
-/// Content type by extension, with a charset for text.
+fn plain(status: StatusCode, message: &'static str) -> Response {
+    let mut resp = Response::new(Body::from(message));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    harden(resp)
+}
+
+// ---------------------------------------------------------------- pure parts
+
+#[derive(Debug, PartialEq)]
+pub enum RangeSpec {
+    /// Send the whole file (no range, or one we do not serve as a range).
+    Full,
+    /// First and last byte, inclusive.
+    Partial(u64, u64),
+    Unsatisfiable,
+}
+
+/// One `Range: bytes=…` value against a file of `len` bytes. Several ranges and
+/// malformed ones get the whole file, which a server may always answer with.
+pub fn parse_range(h: &str, len: u64) -> RangeSpec {
+    let Some(spec) = h.trim().strip_prefix("bytes=") else { return RangeSpec::Full };
+    if spec.contains(',') {
+        return RangeSpec::Full;
+    }
+    let Some((first, last)) = spec.split_once('-') else { return RangeSpec::Full };
+    let (first, last) = (first.trim(), last.trim());
+    if first.is_empty() {
+        // `-N`: the last N bytes.
+        let Ok(n) = last.parse::<u64>() else { return RangeSpec::Full };
+        if n == 0 || len == 0 {
+            return RangeSpec::Unsatisfiable;
+        }
+        return RangeSpec::Partial(len - n.min(len), len - 1);
+    }
+    let Ok(start) = first.parse::<u64>() else { return RangeSpec::Full };
+    if start >= len {
+        return RangeSpec::Unsatisfiable;
+    }
+    if last.is_empty() {
+        return RangeSpec::Partial(start, len - 1);
+    }
+    match last.parse::<u64>() {
+        Ok(end) if end >= start => RangeSpec::Partial(start, end.min(len - 1)),
+        _ => RangeSpec::Full,
+    }
+}
+
+/// `Content-Type` by extension; text (and JSON) is declared UTF-8.
 pub fn content_type(path: &Path) -> String {
-    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     let mime = match ext.as_str() {
         "html" | "htm" => "text/html",
         "md" | "markdown" => "text/markdown",
@@ -200,156 +361,60 @@ pub fn content_type(path: &Path) -> String {
         "wasm" => "application/wasm",
         "json" => "application/json",
         "jsonl" | "log" | "txt" => "text/plain",
-        _ => return mime_guess::from_path(path).first_raw().map(|m| if m.starts_with("text/") { format!("{m}; charset=utf-8") } else { m.to_string() }).unwrap_or_else(|| "application/octet-stream".into()),
+        _ => mime_guess::from_path(path).first_raw().unwrap_or("application/octet-stream"),
     };
     if mime.starts_with("text/") || mime == "application/json" { format!("{mime}; charset=utf-8") } else { mime.to_string() }
 }
 
-fn is_html(path: &Path) -> bool {
-    matches!(path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref(), Some("html" | "htm"))
-}
-
-async fn serve(abs: &Path, headers: &HeaderMap) -> std::io::Result<Response> {
-    let mut file = tokio::fs::File::open(abs).await?;
-    let md = file.metadata().await?;
-    if md.is_dir() {
-        return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory));
-    }
-    let len = md.len();
-    if is_html(abs) {
-        return serve_html(file, len).await;
-    }
-    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(|r| parse_range(r, len)).unwrap_or(RangeSpec::Full);
-    let (status, start, end) = match range {
-        RangeSpec::Full => (StatusCode::OK, 0, len),
-        RangeSpec::Partial(s, e) => (StatusCode::PARTIAL_CONTENT, s, e + 1),
-        RangeSpec::Unsatisfiable => {
-            let mut r = Response::new(Body::empty());
-            *r.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-            r.headers_mut().insert(header::CONTENT_RANGE, hv(&format!("bytes */{len}")));
-            r.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            return Ok(r);
-        }
-    };
-    if start > 0 {
-        file.seek(std::io::SeekFrom::Start(start)).await?;
-    }
-    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(end - start), 64 * 1024);
-    let mut r = Response::new(Body::from_stream(stream));
-    *r.status_mut() = status;
-    let h = r.headers_mut();
-    h.insert(header::CONTENT_TYPE, hv(&content_type(abs)));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
-    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if status == StatusCode::PARTIAL_CONTENT {
-        h.insert(header::CONTENT_RANGE, hv(&format!("bytes {start}-{}/{len}", end - 1)));
-    }
-    Ok(r)
-}
-
-fn hv(s: &str) -> HeaderValue {
-    HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
-}
-
-/// HTML: the whole document (ranges are ignored), with the prelude inserted.
-async fn serve_html(mut file: tokio::fs::File, len: u64) -> std::io::Result<Response> {
-    let mut head = Vec::with_capacity(SNIFF_BYTES.min(len as usize));
-    (&mut file).take(SNIFF_BYTES as u64).read_to_end(&mut head).await?;
-    let offset = prelude_offset(&head);
-    let (prelude, content_type): (&'static [u8], &str) = match offset {
-        Some(_) => (PRELUDE.as_bytes(), "text/html; charset=utf-8"),
-        // UTF-16: leave the bytes alone and let the BOM speak.
-        None => (b"", "text/html"),
-    };
-    let offset = offset.unwrap_or(0);
-    let rest_len = len.saturating_sub(head.len() as u64);
-    let head = Bytes::from(head);
-    let parts: Vec<std::io::Result<Bytes>> = vec![Ok(head.slice(..offset)), Ok(Bytes::from_static(prelude)), Ok(head.slice(offset..))];
-    let rest = tokio_util::io::ReaderStream::with_capacity(file.take(rest_len), 64 * 1024);
-    let body = Body::from_stream(futures::stream::iter(parts).chain(rest));
-    let mut r = Response::new(body);
-    let h = r.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(if content_type.contains("utf-8") { "text/html; charset=utf-8" } else { "text/html" }));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(head.len() as u64 + rest_len + prelude.len() as u64));
-    Ok(r)
-}
-
-fn find_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    (from..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()].eq_ignore_ascii_case(needle))
-}
-
-/// Where the prelude goes in the first bytes of an HTML file: right after `<head …>`,
+/// Where the prelude goes in an HTML file's first bytes: right after the `<head>` tag,
 /// else after the doctype, else after a UTF-8 BOM, else at the start. `None` for
-/// UTF-16 (no injection). Byte-exact, so the BOM, doctype and charset stay intact.
+/// UTF-16 (FF FE or FE FF first), which gets no prelude. Works on bytes, so the BOM,
+/// the doctype and any charset declaration stay as they are.
 pub fn prelude_offset(head: &[u8]) -> Option<usize> {
     if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
         return None;
     }
-    let mut from = 0;
-    while let Some(i) = find_ci(head, b"<head", from) {
-        match head.get(i + 5) {
-            Some(b'>') => return Some(i + 6),
-            Some(c) if c.is_ascii_whitespace() || *c == b'/' => {
-                if let Some(end) = head[i..].iter().position(|b| *b == b'>') {
-                    return Some(i + end + 1);
-                }
-                break;
-            }
-            // `<header>`, `<heading>`… keep looking.
-            _ => from = i + 5,
-        }
+    if let Some(at) = after_head_tag(head) {
+        return Some(at);
     }
     let bom = if head.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
-    let mut i = bom;
-    while head.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
-        i += 1;
-    }
-    if head.len() >= i + 9 && head[i..i + 9].eq_ignore_ascii_case(b"<!doctype") {
-        if let Some(end) = head[i..].iter().position(|b| *b == b'>') {
-            return Some(i + end + 1);
+    let text = bom + head[bom..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let doctype = b"<!doctype";
+    if head.len() >= text + doctype.len() && head[text..text + doctype.len()].eq_ignore_ascii_case(doctype) {
+        if let Some(gt) = find_byte(head, text, b'>') {
+            return Some(gt + 1);
         }
     }
     Some(bom)
 }
 
-#[derive(Debug, PartialEq)]
-pub enum RangeSpec {
-    Full,
-    Partial(u64, u64),
-    Unsatisfiable,
+/// Just past the first `<head>` (or `<head …>`) tag, ignoring case. `<header>` and
+/// `<heading>` do not count. A head tag that does not close within `head` ends the
+/// search.
+fn after_head_tag(head: &[u8]) -> Option<usize> {
+    let tag = b"<head";
+    let mut from = 0;
+    while let Some(at) = find_ci(head, from, tag) {
+        let next = at + tag.len();
+        match head.get(next) {
+            Some(b'>') => return Some(next + 1),
+            Some(b) if b.is_ascii_whitespace() || *b == b'/' => return find_byte(head, next, b'>').map(|gt| gt + 1),
+            _ => from = at + 1,
+        }
+    }
+    None
 }
 
-/// A single `bytes=` range (multi-range requests get the full body, as RFC 9110 allows).
-pub fn parse_range(h: &str, len: u64) -> RangeSpec {
-    let Some(spec) = h.trim().strip_prefix("bytes=") else { return RangeSpec::Full };
-    if spec.contains(',') {
-        return RangeSpec::Full;
+/// First position at or after `from` where `needle` starts, ASCII case ignored.
+fn find_ci(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if hay.len() < needle.len() {
+        return None;
     }
-    let Some((a, b)) = spec.trim().split_once('-') else { return RangeSpec::Full };
-    let (a, b) = (a.trim(), b.trim());
-    if a.is_empty() {
-        let Ok(n) = b.parse::<u64>() else { return RangeSpec::Full };
-        if n == 0 || len == 0 {
-            return RangeSpec::Unsatisfiable;
-        }
-        return RangeSpec::Partial(len - n.min(len), len - 1);
-    }
-    let Ok(start) = a.parse::<u64>() else { return RangeSpec::Full };
-    if start >= len {
-        return RangeSpec::Unsatisfiable;
-    }
-    let end = if b.is_empty() {
-        len - 1
-    } else {
-        match b.parse::<u64>() {
-            Ok(e) if e >= start => e.min(len - 1),
-            _ => return RangeSpec::Full,
-        }
-    };
-    RangeSpec::Partial(start, end)
+    (from..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+fn find_byte(hay: &[u8], from: usize, b: u8) -> Option<usize> {
+    hay.get(from..)?.iter().position(|x| *x == b).map(|i| from + i)
 }
 
 #[cfg(test)]
@@ -357,47 +422,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prelude_goes_after_head_doctype_or_bom() {
-        assert_eq!(prelude_offset(b"<!DOCTYPE html><html><head><title>x"), Some(27));
-        assert_eq!(prelude_offset(b"<html><HEAD lang=\"en\">x"), Some(22));
-        // `<header>` is not a head.
-        assert_eq!(prelude_offset(b"<!doctype html><body><header>x</header>"), Some(15));
-        assert_eq!(prelude_offset(b"\xEF\xBB\xBF<!doctype html><p>"), Some(18));
-        assert_eq!(prelude_offset(b"\xEF\xBB\xBF<p>hi"), Some(3));
-        assert_eq!(prelude_offset(b"  \n<!DOCTYPE html>\n<p>"), Some(18));
-        assert_eq!(prelude_offset(b"<p>fragment"), Some(0));
-        assert_eq!(prelude_offset(b"\xFF\xFE<\0h\0"), None);
-        assert_eq!(prelude_offset(b""), Some(0));
+    fn grants_are_reused_per_folder_and_end() {
+        let grants = Grants::default();
+        let (a, exp) = grants.mint(Path::new("/data/ws/home"), "2026-09-15_x");
+        let left = exp - util::now_ms();
+        assert!(left > GRANT_TTL_MS - 60_000 && left <= GRANT_TTL_MS);
+        assert_eq!(grants.mint(Path::new("/data/ws/home"), "2026-09-15_x"), (a.clone(), exp));
+        let (other_folder, _) = grants.mint(Path::new("/data/ws/home"), "2026-09-15_y");
+        let (other_root, _) = grants.mint(Path::new("/data/ws/shop"), "2026-09-15_x");
+        assert!(other_folder != a && other_root != a && other_folder != other_root);
+        assert_eq!(grants.lookup(&a), Some((PathBuf::from("/data/ws/home"), "2026-09-15_x".to_string())));
+        assert_eq!(grants.lookup("nope"), None);
+
+        grants.expire_all();
+        assert_eq!(grants.lookup(&a), None);
+        let (fresh, _) = grants.mint(Path::new("/data/ws/home"), "2026-09-15_x");
+        assert_ne!(fresh, a);
+        assert_eq!(grants.live.lock().len(), 1, "expired grants are dropped");
     }
 
     #[test]
-    fn view_paths_stay_in_the_grant() {
+    fn grants_near_their_end_are_replaced_and_the_map_is_capped() {
+        let grants = Grants::default();
+        let root = Path::new("/r");
+        let now = util::now_ms();
+        let (a, _) = grants.mint_at(root, "f", now);
+        // Just under an hour left: a new one.
+        let (b, _) = grants.mint_at(root, "f", now + GRANT_TTL_MS - REUSE_LEFT_MS + 1);
+        assert_ne!(a, b);
+        {
+            let mut live = grants.live.lock();
+            live.clear();
+            for i in 0..MAX_GRANTS {
+                live.insert(format!("t{i}"), Grant { root: root.into(), folder: format!("f{i}"), expires: now + 1000 + i as i64 });
+            }
+        }
+        grants.mint_at(root, "new", now);
+        let live = grants.live.lock();
+        assert_eq!(live.len(), MAX_GRANTS);
+        assert!(!live.contains_key("t0") && live.contains_key("t1"), "the one expiring soonest made room");
+    }
+
+    #[test]
+    fn paths_stay_inside_the_grant() {
         let f = "2026-09-15_x";
-        assert_eq!(check_view_path(f, "2026-09-15_x/report.html"), Ok("2026-09-15_x/report.html".into()));
-        assert_eq!(check_view_path(f, "2026-09-15_x//img/./a.png"), Ok("2026-09-15_x/img/a.png".into()));
-        assert_eq!(check_view_path(f, "_shared/report.css"), Ok("_shared/report.css".into()));
-        assert_eq!(check_view_path(f, "_shared/chart.umd.js"), Ok("_shared/chart.umd.js".into()));
-        assert_eq!(check_view_path(f, "other-card/report.html"), Err(Refusal::NotFound));
-        assert_eq!(check_view_path(f, "workspace.json"), Err(Refusal::NotFound));
-        assert_eq!(check_view_path(f, "2026-09-15_x"), Err(Refusal::NotFound));
-        assert_eq!(check_view_path(f, "2026-09-15_x/../other/x"), Err(Refusal::Forbidden));
-        assert_eq!(check_view_path(f, "2026-09-15_x/.env"), Err(Refusal::Forbidden));
-        assert_eq!(check_view_path(f, "2026-09-15_x/keys/id_rsa"), Err(Refusal::Forbidden));
-        assert_eq!(check_view_path(f, "2026-09-15_x/a\\b"), Err(Refusal::Forbidden));
-    }
-
-    #[test]
-    fn grants_are_reused_and_expire() {
-        let g = Grants::default();
-        let (a, exp) = g.mint(Path::new("/r"), "f");
-        assert!(exp > util::now_ms());
-        assert_eq!(g.mint(Path::new("/r"), "f").0, a);
-        assert_ne!(g.mint(Path::new("/r"), "g").0, a);
-        assert_ne!(g.mint(Path::new("/other"), "f").0, a);
-        assert!(g.get(&a).is_some());
-        g.expire_all();
-        assert!(g.get(&a).is_none());
-        assert_ne!(g.mint(Path::new("/r"), "f").0, a);
+        let ok = |p: &str| check_path(p, f);
+        assert_eq!(ok("2026-09-15_x/report.html"), Ok("2026-09-15_x/report.html".into()));
+        assert_eq!(ok("2026-09-15_x//img/./a.png"), Ok("2026-09-15_x/img/a.png".into()));
+        assert_eq!(ok("_shared/report.css"), Ok("_shared/report.css".into()));
+        assert_eq!(ok("_shared/chart.umd.js"), Ok("_shared/chart.umd.js".into()));
+        for outside in ["other-card/report.html", "workspace.json", "2026-09-15_x", "2026-09-15_x/", "", "_shared"] {
+            assert_eq!(ok(outside), Err(Refusal::Outside), "{outside}");
+        }
+        for private in ["2026-09-15_x/../other/x", "2026-09-15_x/.env", "2026-09-15_x/keys/id_rsa", "2026-09-15_x/a\\b", "2026-09-15_x/a\0b", "../x"] {
+            assert_eq!(ok(private), Err(Refusal::Private), "{private}");
+        }
     }
 
     #[test]
@@ -405,19 +484,61 @@ mod tests {
         assert_eq!(parse_range("bytes=0-9", 100), RangeSpec::Partial(0, 9));
         assert_eq!(parse_range("bytes=90-", 100), RangeSpec::Partial(90, 99));
         assert_eq!(parse_range("bytes=-10", 100), RangeSpec::Partial(90, 99));
+        assert_eq!(parse_range("bytes=-500", 100), RangeSpec::Partial(0, 99));
         assert_eq!(parse_range("bytes=50-500", 100), RangeSpec::Partial(50, 99));
         assert_eq!(parse_range("bytes=100-", 100), RangeSpec::Unsatisfiable);
+        assert_eq!(parse_range("bytes=-0", 100), RangeSpec::Unsatisfiable);
+        assert_eq!(parse_range("bytes=-5", 0), RangeSpec::Unsatisfiable);
         assert_eq!(parse_range("bytes=0-1,5-6", 100), RangeSpec::Full);
         assert_eq!(parse_range("items=0-1", 100), RangeSpec::Full);
+        assert_eq!(parse_range("bytes=9-3", 100), RangeSpec::Full);
+        assert_eq!(parse_range("bytes=x-3", 100), RangeSpec::Full);
+        assert_eq!(parse_range("bytes=5", 100), RangeSpec::Full);
     }
 
     #[test]
-    fn popups_stay_sandboxed_and_links_go_through_the_frame() {
+    fn content_types() {
+        let ct = |p: &str| content_type(Path::new(p));
+        assert_eq!(ct("a.HTML"), "text/html; charset=utf-8");
+        assert_eq!(ct("m.glb"), "model/gltf-binary");
+        assert_eq!(ct("x.png"), "image/png");
+        assert_eq!(ct("x.css"), "text/css; charset=utf-8");
+        assert_eq!(ct("noext"), "application/octet-stream");
+        assert_eq!(ct("data.json"), "application/json; charset=utf-8");
+        assert_eq!(ct("run.log"), "text/plain; charset=utf-8");
+        assert_eq!(ct("app.mjs"), "text/javascript; charset=utf-8");
+        assert_eq!(ct("scene.gltf"), "model/gltf+json");
+    }
+
+    #[test]
+    fn the_prelude_goes_after_head_doctype_or_bom() {
+        let bom = |s: &str| [&[0xEF, 0xBB, 0xBF][..], s.as_bytes()].concat();
+        assert_eq!(prelude_offset(b"<!DOCTYPE html><html><head><title>x"), Some(27));
+        assert_eq!(prelude_offset(b"<html><HEAD lang=\"en\">x"), Some(22));
+        assert_eq!(prelude_offset(b"<!doctype html><body><header>x</header>"), Some(15));
+        assert_eq!(prelude_offset(&bom("<!doctype html><p>")), Some(18));
+        assert_eq!(prelude_offset(&bom("<p>hi")), Some(3));
+        assert_eq!(prelude_offset(b"  \n<!DOCTYPE html>\n<p>"), Some(18));
+        assert_eq!(prelude_offset(b"<p>fragment"), Some(0));
+        assert_eq!(prelude_offset(&[0xFF, 0xFE, b'<', 0, b'h', 0]), None);
+        assert_eq!(prelude_offset(&[0xFE, 0xFF, 0, b'<']), None);
+        assert_eq!(prelude_offset(b""), Some(0));
+        // A head tag cut off by the sniff window: fall back to the doctype.
+        assert_eq!(prelude_offset(b"<!doctype html><head lang=\"en"), Some(15));
+        assert_eq!(prelude_offset(b"<heading>x</heading><head/>"), Some(27));
+        assert_eq!(prelude_offset(b"<!doctype html"), Some(0));
+    }
+
+    #[test]
+    fn the_sandbox_and_prelude_hold() {
         assert!(CSP.starts_with("sandbox allow-scripts allow-popups allow-downloads;"));
-        assert!(!CSP.contains("allow-same-origin") && !CSP.contains("escape-sandbox") && !CSP.contains("allow-top-navigation"));
-        // The message web/src/features/workspace/viewers/basic.tsx (HtmlView) listens for.
-        assert!(PRELUDE.contains("parent.postMessage({type:'workbench:open-link',href:u.href},'*')"));
-        assert!(!PRELUDE.contains("_blank"), "a popup from the report would stay sandboxed");
+        for loose in ["allow-same-origin", "escape-sandbox", "allow-top-navigation"] {
+            assert!(!CSP.contains(loose), "{loose}");
+        }
+        assert!(PRELUDE.starts_with("<meta name=\"color-scheme\" content=\"dark\">"));
+        assert!(PRELUDE.contains("workbench:open-link") && PRELUDE.contains("postMessage"));
+        assert!(!PRELUDE.contains("_blank"));
+        assert!(PRELUDE.contains("<style data-workbench-chrome>") && PRELUDE.contains("<script data-workbench-chrome>"));
     }
 
     #[test]
@@ -433,14 +554,5 @@ mod tests {
         // A report outside Workbench gets a plain refusal; no network is involved either way.
         assert!(PRELUDE.contains("framed") && !PRELUDE.contains("fetch(") && !PRELUDE.contains("XMLHttpRequest"));
         assert_eq!(PRELUDE.matches("<script").count(), PRELUDE.matches("</script>").count());
-    }
-
-    #[test]
-    fn content_types() {
-        assert_eq!(content_type(Path::new("a.HTML")), "text/html; charset=utf-8");
-        assert_eq!(content_type(Path::new("m.glb")), "model/gltf-binary");
-        assert_eq!(content_type(Path::new("x.png")), "image/png");
-        assert_eq!(content_type(Path::new("x.css")), "text/css; charset=utf-8");
-        assert_eq!(content_type(Path::new("noext")), "application/octet-stream");
     }
 }

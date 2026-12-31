@@ -1,7 +1,11 @@
 // Feature slice: workspace. Owned by the workspace slice — see docs/ARCHITECTURE.md.
-// Mr. Mak-style deliverable cards (adapted from Mr. Mak Workspace, MIT): the
-// 'workspace.home' grid, the 'card' panel with its step viewers, the 'workspace'
-// tool window, palette commands and the phone's 'workspace' tab.
+//
+// Deliverable cards: panels 'workspace.home' (the grid, and the trash) and 'card'
+// (one card and its steps), the 'workspace' tool window (left), palette commands,
+// the phone's 'workspace' tab and a provider that keeps views fresh from events.
+//
+// Only the provider (with the feature's dialogs) loads with the app; panels, the
+// tool window and the phone tab load when first shown.
 
 import { lazy } from 'react'
 import { LayoutGrid, Plus, Search, SquareKanban, Trash2 } from 'lucide-react'
@@ -40,7 +44,7 @@ const feature: FeatureModule = {
       title: 'New card…',
       group: 'Workspace',
       icon: Plus,
-      keywords: ['workspace', 'deliverable', 'report', 'create'],
+      keywords: ['create', 'card', 'deliverable', 'report'],
       run: (c) => useWsUi.getState().openNewCard(c.projectId ?? HOME),
     },
     {
@@ -48,7 +52,7 @@ const feature: FeatureModule = {
       title: 'Open card…',
       group: 'Workspace',
       icon: Search,
-      keywords: ['workspace', 'deliverable', 'report', 'find'],
+      keywords: ['find', 'search', 'cards', 'deliverables', 'reports'],
       run: () => useWsUi.getState().setPicker(true),
     },
     {
@@ -56,7 +60,7 @@ const feature: FeatureModule = {
       title: 'Workspace Trash',
       group: 'Workspace',
       icon: Trash2,
-      keywords: ['workspace', 'deleted cards', 'restore', 'undelete'],
+      keywords: ['deleted cards', 'restore', 'undelete', 'bin'],
       run: () => openTrash(),
     },
   ],
@@ -67,10 +71,11 @@ const feature: FeatureModule = {
       icon: LayoutGrid,
       order: 25,
       component: MobileWorkspace,
+      // Cards open inside the tab on a phone; the home panel means its card list.
       openPanel: (p) => {
         const { scope, cardId, step } = p.params
         if (p.kind === 'card' && typeof scope === 'string' && typeof cardId === 'string') {
-          useWsUi.getState().setMobile({ scope, cardId, step: typeof step === 'number' ? step : undefined })
+          useWsUi.getState().setMobile(typeof step === 'number' ? { scope, cardId, step } : { scope, cardId })
           return true
         }
         if (p.kind === 'workspace.home') {

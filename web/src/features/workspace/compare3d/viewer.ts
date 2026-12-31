@@ -1,37 +1,65 @@
-/**
- * Minimal imperative three.js model viewer for side-by-side comparisons.
- * Adapted from Mr. Mak Workspace (MIT), src/lib/three/viewer.ts.
- *
- *   • every model is normalised into the same 2-unit box, so two panes compare honestly
- *   • shading set: wireframe over a dark body (quads when the file declares
- *     FB_ngon_encoding), clay, geometry normals, textured PBR, raw texture channels
- *   • one shared Draco decoder, served from our own origin (the JS build: the app's
- *     CSP allows no WebAssembly compilation)
- *   • camera state in/out so panes can be locked together
- *
- * Everything is disposed on unmount. UI colours come from the theme tokens.
- */
-import * as THREE from 'three'
-import { GLTFLoader, type GLTFLoaderPlugin, type GLTFParser } from 'three/examples/jsm/loaders/GLTFLoader.js'
-import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
+// One pane of the 3D comparison, imperatively: a three.js renderer, scene, camera and
+// orbit controls in a container element, a loaded glTF model and its shading modes.
+//
+// The app's CSP shapes the loading:
+// - no WebAssembly: Draco meshes are decoded by the asm.js build of the decoder;
+// - `connect-src 'self'` refuses fetch() of blob: and data: URLs, which is how
+//   ImageBitmapLoader reads a .glb's embedded images, while `img-src` allows them:
+//   textures are decoded through <img> (TextureLoader) instead.
+
+import {
+  ACESFilmicToneMapping,
+  AmbientLight,
+  Box3,
+  BufferGeometry,
+  Color,
+  DirectionalLight,
+  DoubleSide,
+  Float32BufferAttribute,
+  Group,
+  HemisphereLight,
+  LineBasicMaterial,
+  LineSegments,
+  MathUtils,
+  MeshBasicMaterial,
+  MeshNormalMaterial,
+  MeshStandardMaterial,
+  PerspectiveCamera,
+  PMREMGenerator,
+  Scene,
+  SRGBColorSpace,
+  TextureLoader,
+  Vector3,
+  Vector4,
+  WebGLRenderer,
+  WireframeGeometry,
+  type Material,
+  type Mesh,
+  type Object3D,
+  type Texture,
+  type WebGLRenderTarget,
+} from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
+import { GLTFLoader, type GLTFLoaderPlugin, type GLTFParser } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import dracoDecoderUrl from 'three/examples/jsm/libs/draco/draco_decoder.js?url'
+import { cssVar } from '@/theme/palette'
 import { SHADING_MODES, type ShadingModeId } from '../logic'
+import { ngonOutline } from './ngon'
 
 export type ShadingMode = ShadingModeId
-const KNOWN_MODES = new Set<string>(SHADING_MODES)
 
 export interface ViewerStats {
   vertices: number
   triangles: number
   meshes: number
   materials: number
+  hasBaseMap: boolean
   hasNormalMap: boolean
   hasRoughMap: boolean
   hasMetalMap: boolean
-  hasBaseMap: boolean
-  /** Largest texture dimension in pixels; 0 when untextured. */
+  /** Largest texture edge in px, 0 when untextured. */
   textureSize: number
 }
 
@@ -40,368 +68,309 @@ export interface CameraState {
   target: [number, number, number]
 }
 
+/** Every model is scaled so that its largest dimension is this many units. */
+const MODEL_SIZE = 2
+/** Room around a framed model (1 = touching the edges). */
+const FRAME_MARGIN = 1.15
+/** How far above the model's centre the camera looks from, in degrees. */
+const FRAME_ELEVATION = 12
 /**
- * Recover polygon outlines from a triangulated glTF. With FB_ngon_encoding the
- * triangles of one polygon are consecutive and share their first index; within a
- * group, an edge used once is outline, an edge used twice an internal diagonal.
+ * After the user lets go, the orbit glides on (damping). Those frames still count as
+ * the user's move, so locked panes follow to where it stops, but for no longer than this.
  */
-function ngonGroups(geo: THREE.BufferGeometry): number[] {
-  const index = geo.index
-  const pos = geo.attributes.position
-  const triCount = index ? index.count / 3 : (pos?.count ?? 0) / 3
-  const at = index ? (i: number) => index.getX(i) : (i: number) => i
-  const sizes: number[] = []
-  let i = 0
-  while (i < triCount) {
-    const first = at(i * 3)
-    let j = i + 1
-    while (j < triCount && at(j * 3) === first) j++
-    sizes.push(j - i)
-    i = j
+const GLIDE_FRAMES = 90
+
+// ---------------------------------------------------------------- shared Draco decoder
+
+/** One decoder for every pane: its workers each compile the whole asm.js decoder. */
+let draco: DRACOLoader | null = null
+let viewersAlive = 0
+let dracoIdle: ReturnType<typeof setTimeout> | undefined
+
+function sharedDraco(): DRACOLoader {
+  if (!draco) {
+    const loader = new DRACOLoader().setWorkerLimit(2)
+    // The bundled decoder has a hashed file name, and setDecoderPath() only takes a
+    // folder; setDecoderConfig() is deprecated. Both settings live in these fields.
+    const fields = loader as unknown as { decoderPaths: { dep_js: string | null }; decoderConfig: Record<string, unknown> }
+    fields.decoderPaths.dep_js = dracoDecoderUrl
+    fields.decoderConfig = { type: 'js' }
+    draco = loader
   }
-  return sizes
+  return draco
 }
 
-function ngonEdgeGeometry(geo: THREE.BufferGeometry): THREE.BufferGeometry {
-  const index = geo.index
-  const pos = geo.attributes.position as THREE.BufferAttribute
-  const at = index ? (i: number) => index.getX(i) : (i: number) => i
-  const out: number[] = []
-  const ea: number[] = []
-  const eb: number[] = []
-  const used: number[] = []
-  let tri = 0
-  for (const size of ngonGroups(geo)) {
-    ea.length = eb.length = used.length = 0
-    for (let t = tri; t < tri + size; t++) {
-      const a = at(t * 3)
-      const b = at(t * 3 + 1)
-      const c = at(t * 3 + 2)
-      for (const [u, v] of [
-        [a, b],
-        [b, c],
-        [c, a],
-      ] as [number, number][]) {
-        const lo = Math.min(u, v)
-        const hi = Math.max(u, v)
-        let found = -1
-        for (let k = 0; k < ea.length; k++) {
-          if (ea[k] === lo && eb[k] === hi) {
-            found = k
-            break
-          }
-        }
-        if (found >= 0) used[found]++
-        else {
-          ea.push(lo)
-          eb.push(hi)
-          used.push(1)
-        }
-      }
-    }
-    for (let k = 0; k < ea.length; k++) {
-      if (used[k] !== 1) continue
-      out.push(pos.getX(ea[k]), pos.getY(ea[k]), pos.getZ(ea[k]), pos.getX(eb[k]), pos.getY(eb[k]), pos.getZ(eb[k]))
-    }
-    tri += size
-  }
-  const g = new THREE.BufferGeometry()
-  g.setAttribute('position', new THREE.Float32BufferAttribute(out, 3))
-  return g
+function viewerCreated() {
+  viewersAlive++
+  clearTimeout(dracoIdle)
 }
 
-/** One Draco decoder for every pane: two panes decode at once. */
-let sharedDraco: DRACOLoader | null = null
-function draco(): DRACOLoader {
-  if (!sharedDraco) {
-    const d = new DRACOLoader() as DRACOLoader & { decoderPaths: { dep_js: string | null }; decoderConfig: Record<string, unknown> }
-    // The asm.js decoder: WebAssembly would need 'wasm-unsafe-eval' in the app's CSP.
-    d.decoderPaths.dep_js = dracoDecoderUrl
-    d.decoderConfig = { type: 'js' }
-    d.setWorkerLimit(2)
-    sharedDraco = d
-  }
-  return sharedDraco
+/** The last pane closed: stop the decoder's workers after a while (a test switch reopens panes at once). */
+function viewerDisposed() {
+  viewersAlive = Math.max(0, viewersAlive - 1)
+  if (viewersAlive) return
+  clearTimeout(dracoIdle)
+  dracoIdle = setTimeout(() => {
+    if (viewersAlive || !draco) return
+    draco.dispose()
+    draco = null
+  }, 60_000)
 }
 
-/**
- * Decode textures through `<img>`, not ImageBitmapLoader: that one `fetch()`es the
- * blob: (or data:) URL of an embedded image, which the app's CSP refuses
- * (`connect-src 'self'`), and the model would render untextured. `img-src` allows
- * blob: and data:. GLTFLoader plugins are created before any texture loads, and
- * it sets `flipY = false` for either loader.
- */
-function imageTextures(parser: GLTFParser): GLTFLoaderPlugin {
-  const loader = new THREE.TextureLoader(parser.options.manager)
+/** A GLTFLoader plugin that only swaps the parser's texture loader for one that uses <img>. */
+function textureThroughImg(parser: GLTFParser): GLTFLoaderPlugin {
+  const loader = new TextureLoader(parser.options.manager)
   loader.setCrossOrigin(parser.options.crossOrigin)
   loader.setRequestHeader(parser.options.requestHeader)
   parser.textureLoader = loader
-  return { name: 'workbench_image_textures' }
+  return { name: 'workbench_texture_through_img' }
 }
 
-/** A theme colour (CSS custom property) as a three.js colour. */
-function themeColor(name: string, fallback: THREE.Color): THREE.Color {
-  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
-  try {
-    return v ? new THREE.Color(v) : fallback
-  } catch {
-    return fallback
+// ---------------------------------------------------------------- helpers
+
+/** A theme colour (tokens.css) for a material; a grey level when the token is missing. */
+function themeColor(token: string, grey: number): Color {
+  const color = new Color().setScalar(grey)
+  const value = cssVar(token)
+  if (value) color.setStyle(value)
+  return color
+}
+
+const materialsOf = (m: Material | Material[]): Material[] => (Array.isArray(m) ? m : [m])
+
+function texturesOf(material: Material): Texture[] {
+  return Object.values(material).filter((v): v is Texture => !!v && (v as Texture).isTexture === true)
+}
+
+/** Frees the GPU side of everything under `root`: geometries, materials and their textures. */
+function disposeTree(root: Object3D) {
+  const geometries = new Set<BufferGeometry>()
+  const materials = new Set<Material>()
+  root.traverse((o) => {
+    const holder = o as Partial<Mesh>
+    if (holder.geometry) geometries.add(holder.geometry)
+    if (holder.material) for (const m of materialsOf(holder.material)) materials.add(m)
+  })
+  for (const g of geometries) g.dispose()
+  for (const m of materials) {
+    for (const t of texturesOf(m)) t.dispose()
+    m.dispose()
   }
 }
 
-const WHITE = new THREE.Color(1, 1, 1)
-const GREY = new THREE.Color(0.76, 0.76, 0.78)
-const NEAR_BLACK = new THREE.Color(0.04, 0.04, 0.05)
-/** A flat tangent-space normal (0.5, 0.5, 1): what "no normal map" looks like. */
-const FLAT_NORMAL = new THREE.Color(0.5, 0.5, 1)
+/** Line segments around each polygon of an FB_ngon_encoding mesh. */
+function outlineGeometry(geometry: BufferGeometry): BufferGeometry {
+  const out = new BufferGeometry()
+  const pos = geometry.getAttribute('position')
+  if (!pos) return out
+  // Read through the attribute so interleaved and quantized positions come out as floats.
+  const positions = new Float32Array(pos.count * 3)
+  for (let i = 0; i < pos.count; i++) {
+    positions[3 * i] = pos.getX(i)
+    positions[3 * i + 1] = pos.getY(i)
+    positions[3 * i + 2] = pos.getZ(i)
+  }
+  out.setAttribute('position', new Float32BufferAttribute(ngonOutline(geometry.index?.array ?? null, positions), 3))
+  return out
+}
 
-export class ModelViewer {
-  readonly renderer: THREE.WebGLRenderer
-  readonly scene = new THREE.Scene()
-  readonly camera: THREE.PerspectiveCamera
-  readonly controls: OrbitControls
+/**
+ * Replaces the texture lookup of MeshBasicMaterial so a data map (normals, roughness,
+ * metalness) shows the numbers it stores, as an image viewer would show the file:
+ * the whole RGB, or one channel as grey (`wbPick` = 1, the channel in `wbMask`),
+ * times `wbFactor`, decoded from sRGB so the output's sRGB encoding cancels out.
+ */
+const DATA_MAP_FRAGMENT = /* glsl */ `
+#ifdef USE_MAP
+  vec4 wbTexel = texture2D( map, vMapUv );
+  vec3 wbValue = mix( wbTexel.rgb, vec3( dot( wbTexel, wbMask ) ), wbPick ) * wbFactor;
+  diffuseColor.rgb *= sRGBTransferEOTF( vec4( wbValue, 1.0 ) ).rgb;
+#endif
+`
 
-  /** Fired whenever the user moves this camera (pane-to-pane sync). */
+function dataMapMaterial(map: Texture, channel: Vector4 | null, factor: number): MeshBasicMaterial {
+  const material = new MeshBasicMaterial({ map, toneMapped: false })
+  const uniforms = {
+    wbMask: { value: channel ?? new Vector4() },
+    wbPick: { value: channel ? 1 : 0 },
+    wbFactor: { value: factor },
+  }
+  // The same source for every such material, so they share one compiled program.
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms)
+    shader.fragmentShader =
+      'uniform vec4 wbMask;\nuniform float wbPick;\nuniform float wbFactor;\n' + shader.fragmentShader.replace('#include <map_fragment>', DATA_MAP_FRAGMENT)
+  }
+  return material
+}
+
+/** A flat data value (0–1 per channel) shown as the number it is, like `dataMapMaterial`. */
+function dataValueMaterial(r: number, g: number, b: number): MeshBasicMaterial {
+  return new MeshBasicMaterial({ color: new Color().setRGB(r, g, b, SRGBColorSpace), toneMapped: false })
+}
+
+// glTF keeps roughness in the green channel and metalness in the blue one.
+const GREEN = new Vector4(0, 1, 0, 0)
+const BLUE = new Vector4(0, 0, 1, 0)
+
+// ---------------------------------------------------------------- the viewer
+
+export class Viewer {
+  /** The user moved this pane's camera (not a re-frame, a spin or `applyCamera`). */
   onCameraChange: ((s: CameraState) => void) | null = null
   onStats: ((s: ViewerStats) => void) | null = null
 
-  private container: HTMLElement
-  private pmrem: THREE.PMREMGenerator
-  private envRT: THREE.WebGLRenderTarget | null = null
-  private root = new THREE.Group()
-  private lightsPbr = new THREE.Group()
-  private lightsClay = new THREE.Group()
-  private originalMaterials = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>()
-  private ownedMaterials = new Set<THREE.Material>()
-  private wireOverlays = new Set<THREE.LineSegments>()
-  /** Wireframe geometry per mesh, built once (rebuilding it on a big mesh is not free). */
-  private ngonEdges = new Map<THREE.Mesh, THREE.BufferGeometry>()
-  private ngonDeclared = false
-  private ro: ResizeObserver
-  private raf = 0
-  private disposed = false
-  private applying = false
-  /** The spin last asked for with setAutoRotate; a grab pauses it without forgetting it. */
-  private spinWanted = false
-  private mode: ShadingMode = 'solid'
-  private clay: THREE.Color
-  private wireBody: THREE.Color
-  private wireLine: THREE.Color
+  private readonly container: HTMLElement
+  private readonly renderer: WebGLRenderer
+  private readonly scene = new Scene()
+  private readonly camera = new PerspectiveCamera(40, 1, 0.01, 200)
+  private readonly controls: OrbitControls
+  private readonly observer: ResizeObserver
+  /** Hemisphere, key and fill: clay and wireframe. */
+  private readonly rig = new Group()
+  /** Ambient and two directional lights on top of the environment: textured. */
+  private readonly pbrLights = new Group()
 
+  private raf = 0
+  private lastFrame = 0
+  private disposed = false
+  private needsRender = true
+  private dragging = false
+  private glide = 0
+  private loads = 0
+  private mode: ShadingMode = 'solid'
+
+  /** The loaded scene inside a group that rotates, scales and centres it. */
+  private model: Group | null = null
+  /** The model's box after normalising. */
+  private readonly bounds = new Box3(new Vector3(-1, -1, -1), new Vector3(1, 1, 1))
+  /** The file declares FB_ngon_encoding. */
+  private ngon = false
+  /** Each mesh's own material(s), as loaded. */
+  private readonly originals = new Map<Mesh, Material | Material[]>()
+  /** Wireframe edges per mesh, kept across mode switches. */
+  private readonly edges = new Map<Mesh, BufferGeometry>()
+  /** What the current mode added: materials we made and line overlays. */
+  private modeMaterials: Material[] = []
+  private overlays: Object3D[] = []
+
+  private pmrem: PMREMGenerator | null = null
+  private envTarget: WebGLRenderTarget | null = null
+
+  /** Throws when WebGL is not available. */
   constructor(container: HTMLElement) {
     this.container = container
-    this.clay = themeColor('--fg-muted', GREY)
-    this.wireBody = themeColor('--bg', NEAR_BLACK)
-    this.wireLine = themeColor('--fg', WHITE)
-
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance', preserveDrawingBuffer: false })
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
-    this.renderer.setClearColor(NEAR_BLACK, 0)
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.05
+    this.renderer = new WebGLRenderer({ antialias: true, alpha: true })
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    this.renderer.outputColorSpace = SRGBColorSpace
+    this.renderer.toneMapping = ACESFilmicToneMapping
     container.appendChild(this.renderer.domElement)
-
-    this.camera = new THREE.PerspectiveCamera(45, 1, 0.01, 200)
-    this.camera.position.set(0, 0.4, 4)
+    viewerCreated()
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.08
-    this.controls.minDistance = 0.4
+    this.controls.minDistance = 0.2
     this.controls.maxDistance = 40
-    this.controls.autoRotateSpeed = 0.9
-    this.controls.addEventListener('change', () => {
-      if (this.applying || !this.onCameraChange) return
-      this.onCameraChange(this.cameraState())
-    })
-    // A manual grab stops auto-rotate. A touch the browser takes over as a scroll ends in
-    // pointercancel: that was no grab, so the spin the toolbar asked for comes back.
-    this.controls.addEventListener('start', () => {
-      this.controls.autoRotate = false
-    })
-    this.renderer.domElement.addEventListener('pointercancel', () => {
-      this.controls.autoRotate = this.spinWanted
-    })
+    this.controls.autoRotateSpeed = 1.5
+    this.controls.addEventListener('start', this.onStart)
+    this.controls.addEventListener('end', this.onEnd)
+    this.controls.addEventListener('change', this.onChange)
+    this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown)
 
-    this.pmrem = new THREE.PMREMGenerator(this.renderer)
+    this.buildLights()
+    this.setMode(this.mode)
 
-    this.lightsClay.add(new THREE.HemisphereLight(WHITE, new THREE.Color(0.1, 0.1, 0.125), 1.15))
-    const key = new THREE.DirectionalLight(WHITE, 1.1)
-    key.position.set(4, 7, 5)
-    this.lightsClay.add(key)
-    const fill = new THREE.DirectionalLight(WHITE, 0.35)
-    fill.position.set(-5, 2, -4)
-    this.lightsClay.add(fill)
-
-    this.lightsPbr.add(new THREE.AmbientLight(WHITE, 0.35))
-    const pk = new THREE.DirectionalLight(WHITE, 1.1)
-    pk.position.set(6, 8, 5)
-    this.lightsPbr.add(pk)
-    const pr = new THREE.DirectionalLight(WHITE, 0.4)
-    pr.position.set(-6, -3, -5)
-    this.lightsPbr.add(pr)
-
-    this.scene.add(this.root)
-    this.ro = new ResizeObserver(() => this.resize())
-    this.ro.observe(container)
+    this.observer = new ResizeObserver(() => this.resize())
+    this.observer.observe(container)
     this.resize()
-    this.tick()
+    this.frame()
+    this.raf = requestAnimationFrame(this.tick)
   }
 
-  /** Load a .glb/.gltf; `rotationY` (degrees) fixes exports that face the wrong way. */
+  /** Loads a .glb/.gltf in place of the current model. `rotationY` is in degrees. */
   async load(url: string, rotationY = 0): Promise<void> {
-    const loader = new GLTFLoader()
-    loader.setDRACOLoader(draco())
-    loader.register(imageTextures)
+    const seq = ++this.loads
+    const loader = new GLTFLoader().setDRACOLoader(sharedDraco()).register(textureThroughImg)
     const gltf = await loader.loadAsync(url)
-    if (this.disposed) return
+    if (this.disposed || seq !== this.loads) {
+      disposeTree(gltf.scene)
+      return
+    }
     this.clearModel()
 
-    const declared: string[] = (gltf.parser as unknown as { json?: { extensionsUsed?: string[] } })?.json?.extensionsUsed ?? []
-    this.ngonDeclared = declared.includes('FB_ngon_encoding')
+    // Rotate first, so the size and centre are measured as the model is shown.
+    const root = gltf.scene
+    root.rotation.y = MathUtils.degToRad(Number.isFinite(rotationY) ? rotationY : 0)
+    const pivot = new Group()
+    pivot.add(root)
+    pivot.updateMatrixWorld(true)
+    const box = new Box3().setFromObject(pivot, true)
+    if (box.isEmpty()) box.set(new Vector3(-1, -1, -1), new Vector3(1, 1, 1))
+    const size = box.getSize(new Vector3())
+    const centre = box.getCenter(new Vector3())
+    const scale = MODEL_SIZE / (Math.max(size.x, size.y, size.z) || 1)
+    pivot.scale.setScalar(scale)
+    pivot.position.copy(centre).multiplyScalar(-scale)
+    pivot.updateMatrixWorld(true)
+    this.bounds.copy(box).translate(centre.negate())
+    this.bounds.min.multiplyScalar(scale)
+    this.bounds.max.multiplyScalar(scale)
 
-    const model = gltf.scene
-    // Yaw first, so the box (and the centring) is measured as shown. Scale the
-    // longest axis to 2 units, then measure again and centre on that.
-    if (rotationY) model.rotation.y += (rotationY * Math.PI) / 180
-    model.updateMatrixWorld(true)
-    const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3())
-    const maxDim = Math.max(size.x, size.y, size.z) || 1
-    model.scale.setScalar(2 / maxDim)
-    model.updateMatrixWorld(true)
-    const centre = new THREE.Box3().setFromObject(model).getCenter(new THREE.Vector3())
-    model.position.sub(centre)
-    this.root.add(model)
-
-    let vertices = 0
-    let triangles = 0
-    let meshes = 0
-    const mats = new Set<THREE.Material>()
-    let hasNormalMap = false
-    let hasRoughMap = false
-    let hasMetalMap = false
-    let hasBaseMap = false
-    let textureSize = 0
-    model.traverse((o) => {
-      const mesh = o as THREE.Mesh
+    root.traverse((o) => {
+      const mesh = o as Mesh
       if (!mesh.isMesh) return
-      meshes++
-      const geo = mesh.geometry as THREE.BufferGeometry
-      if (!geo.attributes.normal) geo.computeVertexNormals()
-      const pos = geo.attributes.position
-      if (pos) vertices += pos.count
-      triangles += geo.index ? geo.index.count / 3 : (pos?.count ?? 0) / 3
-      this.originalMaterials.set(mesh, mesh.material)
-      for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-        if (!m) continue
-        mats.add(m)
-        const s = m as THREE.MeshStandardMaterial
-        if (s.map) hasBaseMap = true
-        if (s.normalMap) hasNormalMap = true
-        if (s.roughnessMap) hasRoughMap = true
-        if (s.metalnessMap) hasMetalMap = true
-        for (const t of [s.map, s.normalMap, s.roughnessMap, s.metalnessMap]) {
-          const img = t?.image as { width?: number; height?: number } | undefined
-          if (img?.width) textureSize = Math.max(textureSize, img.width, img.height ?? 0)
-        }
-      }
+      if (!mesh.geometry.getAttribute('normal')) mesh.geometry.computeVertexNormals()
+      this.originals.set(mesh, mesh.material)
     })
-    this.onStats?.({
-      vertices: Math.round(vertices),
-      triangles: Math.round(triangles),
-      meshes,
-      materials: mats.size,
-      hasBaseMap,
-      hasNormalMap,
-      hasRoughMap,
-      hasMetalMap,
-      textureSize,
-    })
+    const used: unknown = gltf.parser.json?.extensionsUsed
+    this.ngon = Array.isArray(used) && used.includes('FB_ngon_encoding')
+
+    this.model = pivot
+    this.scene.add(pivot)
+    this.onStats?.(this.stats())
     this.frame()
     this.setMode(this.mode)
   }
 
-  setMode(requested: ShadingMode): void {
-    // An unknown mode (from a manifest) would get no lights: a black model.
-    const mode: ShadingMode = KNOWN_MODES.has(requested) ? requested : 'solid'
-    this.mode = mode
-    this.releaseOwned()
-    if (mode === 'pbr' && !this.envRT) {
-      // A procedural room instead of an HDRI: no network fetch.
-      const room = new RoomEnvironment()
-      this.envRT = this.pmrem.fromScene(room, 0.04)
-      room.dispose()
-    }
-    this.scene.environment = mode === 'pbr' ? (this.envRT?.texture ?? null) : null
-    this.lightsPbr.removeFromParent()
-    this.lightsClay.removeFromParent()
-    if (mode === 'pbr') this.scene.add(this.lightsPbr)
-    else if (mode === 'solid' || mode === 'wire') this.scene.add(this.lightsClay)
-
-    for (const [mesh, original] of this.originalMaterials) {
-      const first = (Array.isArray(original) ? original[0] : original) as THREE.MeshStandardMaterial
-      const basic = (p: THREE.MeshBasicMaterialParameters) => this.own(new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, ...p }))
-      switch (mode) {
-        case 'pbr':
-          mesh.material = original
-          break
-        case 'solid':
-          mesh.material = this.own(new THREE.MeshStandardMaterial({ color: this.clay, metalness: 0, roughness: 0.85, side: THREE.DoubleSide }))
-          break
-        case 'normals':
-          mesh.material = this.own(new THREE.MeshNormalMaterial({ side: THREE.DoubleSide }))
-          break
-        case 'wire': {
-          // A dark unlit body so the edges are all you read; pushed back a hair so
-          // the lines sit on top without z-fighting, and still hides far edges.
-          mesh.material = basic({ color: this.wireBody, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 })
-          let wireGeo = this.ngonEdges.get(mesh)
-          if (!wireGeo) {
-            wireGeo = this.ngonDeclared ? ngonEdgeGeometry(mesh.geometry as THREE.BufferGeometry) : new THREE.WireframeGeometry(mesh.geometry)
-            this.ngonEdges.set(mesh, wireGeo)
-          }
-          const wf = new THREE.LineSegments(wireGeo, this.own(new THREE.LineBasicMaterial({ color: this.wireLine })))
-          wf.renderOrder = (mesh.renderOrder || 0) + 1
-          mesh.add(wf)
-          this.wireOverlays.add(wf)
-          break
-        }
-        // Raw channels, unlit: a flat or missing map is obvious.
-        case 'albedo':
-          mesh.material = basic({ map: first?.map ?? null, color: first?.map ? WHITE : (first?.color ?? WHITE) })
-          break
-        case 'normalMap':
-          mesh.material = first?.normalMap ? basic({ map: first.normalMap }) : basic({ color: FLAT_NORMAL })
-          break
-        case 'rough':
-          mesh.material = first?.roughnessMap ? basic({ map: first.roughnessMap }) : basic({ color: new THREE.Color().setScalar(first?.roughness ?? 1) })
-          break
-        case 'metal':
-          mesh.material = first?.metalnessMap ? basic({ map: first.metalnessMap }) : basic({ color: new THREE.Color().setScalar(first?.metalness ?? 0) })
-          break
-      }
-    }
+  setMode(mode: ShadingMode) {
+    // A manifest's odd value must not leave a model unlit and black.
+    const next: ShadingMode = (SHADING_MODES as readonly string[]).includes(mode) ? mode : 'solid'
+    this.mode = next
+    this.releaseMode()
+    this.rig.visible = next === 'solid' || next === 'wire'
+    this.pbrLights.visible = next === 'pbr'
+    this.scene.environment = next === 'pbr' ? this.environment() : null
+    if (this.model) this.applyMode(next)
+    this.needsRender = true
   }
 
-  /** Frame the (normalised) model. Does not broadcast: a pane that loads later must
-   *  not yank a camera already set by hand. */
-  frame(): void {
-    const box = new THREE.Box3().setFromObject(this.root)
-    if (box.isEmpty()) return
-    this.applying = true
-    const size = box.getSize(new THREE.Vector3())
-    const centre = box.getCenter(new THREE.Vector3())
-    const maxDim = Math.max(size.x, size.y, size.z) || 1
-    // Fit both ways: a narrow pane (phone, three models side by side) is limited by
-    // its horizontal field of view.
-    const vfov = (this.camera.fov * Math.PI) / 180
-    const hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.camera.aspect)
-    const dist = (maxDim / 2 / Math.tan(Math.min(vfov, hfov) / 2)) * 1.6
-    this.camera.position.set(centre.x, centre.y + size.y * 0.12, centre.z + dist)
+  setAutoRotate(on: boolean) {
+    this.controls.autoRotate = on
+    this.needsRender = true
+  }
+
+  /** Fits the camera to the model, looking from the front and a little above. Not reported to `onCameraChange`. */
+  frame() {
+    const size = this.bounds.getSize(new Vector3())
+    const centre = this.bounds.getCenter(new Vector3())
+    const halfV = MathUtils.degToRad(this.camera.fov) / 2
+    const aspect = this.camera.aspect > 0 && Number.isFinite(this.camera.aspect) ? this.camera.aspect : 1
+    const halfH = Math.atan(Math.tan(halfV) * aspect)
+    // The front of the box must fit in both directions (a narrow pane is limited by
+    // its width); the camera then backs off by half the depth.
+    const fit = Math.max(size.y / 2 / Math.tan(halfV), size.x / 2 / Math.tan(halfH))
+    const distance = fit * FRAME_MARGIN + size.z / 2
+    const lift = MathUtils.degToRad(FRAME_ELEVATION)
+
+    this.stopGliding()
     this.controls.target.copy(centre)
-    this.controls.update()
-    this.applying = false
+    this.camera.position.set(centre.x, centre.y + Math.sin(lift) * distance, centre.z + Math.cos(lift) * distance)
+    this.camera.near = Math.max(distance / 100, 0.001)
+    this.camera.far = distance * 100
+    this.camera.updateProjectionMatrix()
+    this.camera.lookAt(centre)
+    this.needsRender = true
   }
 
   cameraState(): CameraState {
@@ -410,87 +379,287 @@ export class ModelViewer {
     return { pos: [p.x, p.y, p.z], target: [t.x, t.y, t.z] }
   }
 
-  /** Apply another pane's camera without echoing a change back. */
-  applyCamera(s: CameraState): void {
-    this.applying = true
-    this.camera.position.set(...s.pos)
-    this.controls.target.set(...s.target)
-    this.controls.update()
-    this.applying = false
+  /** Takes another pane's camera (camera lock). Not reported back to `onCameraChange`. */
+  applyCamera(state: CameraState) {
+    // The user is holding this pane: their hand wins.
+    if (this.dragging) return
+    this.stopGliding()
+    this.camera.position.fromArray(state.pos)
+    this.controls.target.fromArray(state.target)
+    this.camera.lookAt(this.controls.target)
+    this.needsRender = true
   }
 
-  setAutoRotate(on: boolean): void {
-    this.spinWanted = on
-    this.controls.autoRotate = on
-  }
-
-  private own<T extends THREE.Material>(m: T): T {
-    this.ownedMaterials.add(m)
-    return m
-  }
-
-  /** Drop what this viewer created; never loaded assets. Cached outlines stay. */
-  private releaseOwned(): void {
-    const cached = new Set(this.ngonEdges.values())
-    for (const wf of this.wireOverlays) {
-      wf.removeFromParent()
-      if (!cached.has(wf.geometry)) wf.geometry.dispose()
-    }
-    this.wireOverlays.clear()
-    for (const m of this.ownedMaterials) m.dispose()
-    this.ownedMaterials.clear()
-  }
-
-  private clearModel(): void {
-    this.releaseOwned()
-    for (const g of this.ngonEdges.values()) g.dispose()
-    this.ngonEdges.clear()
-    this.originalMaterials.clear()
-    for (const child of this.root.children.slice()) {
-      this.root.remove(child)
-      child.traverse((o) => {
-        const mesh = o as THREE.Mesh
-        if (!mesh.isMesh) return
-        mesh.geometry?.dispose()
-        for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-          if (!m) continue
-          for (const v of Object.values(m as unknown as Record<string, unknown>)) {
-            if (v && (v as THREE.Texture).isTexture) (v as THREE.Texture).dispose()
-          }
-          m.dispose()
-        }
-      })
-    }
-  }
-
-  private resize(): void {
-    const w = this.container.clientWidth || 1
-    const h = this.container.clientHeight || 1
-    this.renderer.setSize(w, h, false)
-    this.camera.aspect = w / h
-    this.camera.updateProjectionMatrix()
-  }
-
-  private tick = (): void => {
+  dispose() {
     if (this.disposed) return
+    this.disposed = true
+    cancelAnimationFrame(this.raf)
+    this.observer.disconnect()
+    this.onCameraChange = null
+    this.onStats = null
+    this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown)
+    this.controls.removeEventListener('start', this.onStart)
+    this.controls.removeEventListener('end', this.onEnd)
+    this.controls.removeEventListener('change', this.onChange)
+    this.controls.dispose()
+    this.clearModel()
+    this.envTarget?.dispose()
+    this.pmrem?.dispose()
+    this.renderer.dispose()
+    // Browsers allow only so many live WebGL contexts; give this one back now.
+    this.renderer.forceContextLoss()
+    this.renderer.domElement.remove()
+    viewerDisposed()
+  }
+
+  // ---------------------------------------------------------------- loop and input
+
+  private readonly tick = (now: number) => {
     this.raf = requestAnimationFrame(this.tick)
-    this.controls.update()
+    // Seconds since the last frame, so the spin keeps its speed on fast displays.
+    const dt = this.lastFrame ? Math.min((now - this.lastFrame) / 1000, 0.1) : 1 / 60
+    this.lastFrame = now
+    const moved = this.controls.update(dt)
+    if (this.glide > 0) this.glide = moved ? this.glide - 1 : 0
+    if (moved || this.needsRender) this.render()
+  }
+
+  private render() {
+    this.needsRender = false
     this.renderer.render(this.scene, this.camera)
   }
 
-  dispose(): void {
-    this.disposed = true
-    cancelAnimationFrame(this.raf)
-    this.ro.disconnect()
-    this.controls.dispose()
-    this.clearModel()
-    this.envRT?.dispose()
-    this.pmrem.dispose()
-    this.renderer.dispose()
-    // dispose() leaves the WebGL context alive until garbage collection. Browsers cap live
-    // contexts (Chrome: 16) and drop the oldest past that, so a test with many panes, switched a
-    // few times, could take the context of a live pane or of a terminal. Release it now.
-    this.renderer.forceContextLoss()
-    this.renderer.domElement.remove()
+  private resize() {
+    const w = this.container.clientWidth
+    const h = this.container.clientHeight
+    if (!w || !h) return
+    this.renderer.setSize(w, h, false)
+    this.camera.aspect = w / h
+    this.camera.updateProjectionMatrix()
+    // Resizing clears the canvas: draw again before the browser paints it empty.
+    this.render()
+  }
+
+  private readonly onStart = () => {
+    this.dragging = true
+    this.glide = 0
+  }
+
+  private readonly onEnd = () => {
+    this.dragging = false
+    this.glide = GLIDE_FRAMES
+  }
+
+  private readonly onChange = () => {
+    this.needsRender = true
+    if (this.dragging || this.glide > 0) this.onCameraChange?.(this.cameraState())
+  }
+
+  /** Grabbing the model stops its spin (a wheel zoom does not). */
+  private readonly onPointerDown = () => {
+    this.controls.autoRotate = false
+  }
+
+  /**
+   * Ends a glide before the camera is set from outside: stops reporting it, and spends
+   * the orbit's leftover momentum so it cannot carry the new camera away. With damping
+   * off, one update() applies whatever is left and clears it; the caller then
+   * overwrites the camera anyway.
+   */
+  private stopGliding() {
+    this.glide = 0
+    this.controls.enableDamping = false
+    this.controls.update()
+    this.controls.enableDamping = true
+  }
+
+  // ---------------------------------------------------------------- lights and modes
+
+  private buildLights() {
+    const hemisphere = new HemisphereLight()
+    hemisphere.groundColor.setScalar(0.35)
+    hemisphere.intensity = 1.4
+    const key = new DirectionalLight()
+    key.intensity = 2.2
+    key.position.set(3, 5, 4)
+    const fill = new DirectionalLight()
+    fill.intensity = 0.7
+    fill.position.set(-4, 2, -3)
+    this.rig.add(hemisphere, key, fill)
+
+    const ambient = new AmbientLight()
+    ambient.intensity = 0.25
+    const sun = new DirectionalLight()
+    sun.intensity = 1.2
+    sun.position.set(3, 5, 4)
+    const back = new DirectionalLight()
+    back.intensity = 0.5
+    back.position.set(-3, 3, -4)
+    this.pbrLights.add(ambient, sun, back)
+
+    this.scene.add(this.rig, this.pbrLights)
+  }
+
+  /** A room lit by area lights, pre-filtered once for reflections: no HDRI to download. */
+  private environment(): Texture {
+    if (!this.envTarget) {
+      this.pmrem = new PMREMGenerator(this.renderer)
+      const room = new RoomEnvironment()
+      this.envTarget = this.pmrem.fromScene(room, 0.04)
+      room.dispose()
+    }
+    return this.envTarget.texture
+  }
+
+  private own<M extends Material>(material: M): M {
+    this.modeMaterials.push(material)
+    return material
+  }
+
+  /** Puts the loaded materials back and frees what the last mode made (never the loaded assets). */
+  private releaseMode() {
+    for (const o of this.overlays) o.removeFromParent()
+    this.overlays = []
+    for (const [mesh, material] of this.originals) mesh.material = material
+    for (const m of this.modeMaterials) m.dispose()
+    this.modeMaterials = []
+  }
+
+  private applyMode(mode: ShadingMode) {
+    const meshes = [...this.originals.keys()]
+    switch (mode) {
+      case 'pbr':
+        return
+      case 'solid': {
+        const clay = this.own(new MeshStandardMaterial({ color: themeColor('--fg-muted', 0.62), metalness: 0, roughness: 0.85, side: DoubleSide }))
+        for (const mesh of meshes) mesh.material = clay
+        return
+      }
+      case 'normals': {
+        const normals = this.own(new MeshNormalMaterial({ side: DoubleSide }))
+        for (const mesh of meshes) mesh.material = normals
+        return
+      }
+      case 'wire': {
+        // The body only hides what is behind it; the offset pushes it back so the
+        // lines on its surface win the depth test.
+        const body = this.own(
+          new MeshBasicMaterial({
+            color: themeColor('--bg', 0.12),
+            side: DoubleSide,
+            polygonOffset: true,
+            polygonOffsetFactor: 1,
+            polygonOffsetUnits: 1,
+            toneMapped: false,
+          }),
+        )
+        const line = this.own(new LineBasicMaterial({ color: themeColor('--fg', 0.88), toneMapped: false }))
+        for (const mesh of meshes) {
+          mesh.material = body
+          const lines = new LineSegments(this.edgesOf(mesh), line)
+          mesh.add(lines)
+          this.overlays.push(lines)
+        }
+        return
+      }
+      default: {
+        // Channel views read the first material of each mesh; meshes sharing it share the view.
+        const views = new Map<Material, Material>()
+        for (const mesh of meshes) {
+          const source = materialsOf(this.originals.get(mesh) ?? mesh.material)[0]
+          let view = views.get(source)
+          if (!view) {
+            view = this.own(this.channelMaterial(mode, source))
+            views.set(source, view)
+          }
+          mesh.material = view
+        }
+      }
+    }
+  }
+
+  private channelMaterial(mode: 'albedo' | 'normalMap' | 'rough' | 'metal', source: Material): Material {
+    const s = source as Partial<MeshStandardMaterial>
+    switch (mode) {
+      case 'albedo': {
+        // The map as authored (under the default white tint), else the flat colour.
+        const albedo = new MeshBasicMaterial({ side: source.side, alphaTest: source.alphaTest, toneMapped: false })
+        if (s.map) albedo.map = s.map
+        else if (s.color) albedo.color.copy(s.color)
+        return albedo
+      }
+      case 'normalMap':
+        // No map: the flat "straight up" blue every tangent-space normal map starts from.
+        return s.normalMap ? dataMapMaterial(s.normalMap, null, 1) : dataValueMaterial(0.5, 0.5, 1)
+      case 'rough': {
+        const roughness = s.roughness ?? 1
+        return s.roughnessMap ? dataMapMaterial(s.roughnessMap, GREEN, roughness) : dataValueMaterial(roughness, roughness, roughness)
+      }
+      case 'metal': {
+        const metalness = s.metalness ?? 0
+        return s.metalnessMap ? dataMapMaterial(s.metalnessMap, BLUE, metalness) : dataValueMaterial(metalness, metalness, metalness)
+      }
+    }
+  }
+
+  private edgesOf(mesh: Mesh): BufferGeometry {
+    let geometry = this.edges.get(mesh)
+    if (!geometry) {
+      geometry = this.ngon ? outlineGeometry(mesh.geometry) : new WireframeGeometry(mesh.geometry)
+      this.edges.set(mesh, geometry)
+    }
+    return geometry
+  }
+
+  // ---------------------------------------------------------------- model
+
+  private stats(): ViewerStats {
+    const s: ViewerStats = {
+      vertices: 0,
+      triangles: 0,
+      meshes: 0,
+      materials: 0,
+      hasBaseMap: false,
+      hasNormalMap: false,
+      hasRoughMap: false,
+      hasMetalMap: false,
+      textureSize: 0,
+    }
+    const materials = new Set<Material>()
+    for (const [mesh, material] of this.originals) {
+      s.meshes++
+      const position = mesh.geometry.getAttribute('position')
+      if (position) {
+        s.vertices += position.count
+        s.triangles += Math.floor((mesh.geometry.index ? mesh.geometry.index.count : position.count) / 3)
+      }
+      for (const m of materialsOf(material)) materials.add(m)
+    }
+    s.materials = materials.size
+    for (const m of materials) {
+      const std = m as Partial<MeshStandardMaterial>
+      s.hasBaseMap ||= !!std.map
+      s.hasNormalMap ||= !!std.normalMap
+      s.hasRoughMap ||= !!std.roughnessMap
+      s.hasMetalMap ||= !!std.metalnessMap
+      for (const t of texturesOf(m)) {
+        const image = t.image as { width?: number; height?: number } | null | undefined
+        s.textureSize = Math.max(s.textureSize, image?.width ?? 0, image?.height ?? 0)
+      }
+    }
+    return s
+  }
+
+  private clearModel() {
+    this.releaseMode()
+    for (const g of this.edges.values()) g.dispose()
+    this.edges.clear()
+    if (this.model) {
+      this.scene.remove(this.model)
+      disposeTree(this.model)
+    }
+    this.model = null
+    this.originals.clear()
+    this.needsRender = true
   }
 }

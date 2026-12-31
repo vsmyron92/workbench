@@ -34,7 +34,7 @@ export function OpenButtons({ url, name }: { url: string; name: string }) {
 
 /**
  * A report in a sandboxed iframe, kept hidden until it has loaded and painted
- * (two animation frames), so there is no white flash (a Mr. Mak lesson).
+ * (two animation frames), so there is no white flash.
  */
 export function HtmlView({ url, title, label, reloadKey, card }: { url: string; title: string; label: string; reloadKey?: number; card?: WorkspaceCard }) {
   const [loaded, setLoaded] = useState(false)

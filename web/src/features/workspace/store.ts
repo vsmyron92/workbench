@@ -60,7 +60,7 @@ interface WsDrafts {
 }
 
 /**
- * Markdown drafts outlive the editor (as in Mr. Mak): switching steps, an agent
+ * Markdown drafts outlive the editor: switching steps, an agent
  * opening another step, or a reload keep them; coming back restores the editor.
  * Changed drafts are kept in this tab's sessionStorage.
  */

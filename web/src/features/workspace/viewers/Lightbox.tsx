@@ -1,5 +1,5 @@
-// Full-screen image preview: arrow keys browse, Fit / 100%, open original, download.
-// (Mr. Mak's report lightbox, as a React overlay.)
+// A full-screen preview over the whole app for one image of a set (an image step,
+// a gallery). Arrow keys browse, Esc closes, a click on the image zooms to 100%.
 
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -12,39 +12,41 @@ export interface LightboxItem {
 }
 
 export function Lightbox({ items, index, onIndex, onClose }: { items: LightboxItem[]; index: number; onIndex: (i: number) => void; onClose: () => void }) {
-  const [actual, setActual] = useState(false)
-  const [failed, setFailed] = useState(false)
-  const ref = useRef<HTMLDivElement>(null)
   const item = items[index]
   const count = items.length
-  const go = (d: number) => {
-    if (count > 1) onIndex((index + d + count) % count)
-  }
+  const several = count > 1
+  const dialogRef = useRef<HTMLDivElement>(null)
+  // Zoom and load errors belong to one item: switching items starts over at fit.
+  const itemKey = item ? `${index}\n${item.url}` : ''
+  const [actualFor, setActualFor] = useState<string | null>(null)
+  const [failedFor, setFailedFor] = useState<string | null>(null)
+  const actual = actualFor === itemKey
+  const failed = failedFor === itemKey
+  const toggleZoom = () => setActualFor(actual ? null : itemKey)
+  const step = (by: number) => onIndex((((index + by) % count) + count) % count)
 
+  // Focus goes into the dialog while it is open, then back where it was.
+  const shown = !!item
   useEffect(() => {
-    setActual(false)
-    setFailed(false)
-  }, [index])
+    if (!shown) return
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    dialogRef.current?.focus({ preventScroll: true })
+    return () => {
+      if (before?.isConnected) before.focus({ preventScroll: true })
+    }
+  }, [shown])
 
+  // Captured on window before anything else sees them, so the panel underneath
+  // does not also act on Esc or the arrows.
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
-    ref.current?.focus({ preventScroll: true })
-    return () => previous?.focus?.({ preventScroll: true })
-  }, [])
-
-  useEffect(() => {
+    if (!shown) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        onClose()
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault()
-        go(1)
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault()
-        go(-1)
-      }
+      if (e.key === 'Escape') onClose()
+      else if (several && !e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') step(-1)
+      else if (several && !e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') step(1)
+      else return
+      e.preventDefault()
+      e.stopPropagation()
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
@@ -52,25 +54,25 @@ export function Lightbox({ items, index, onIndex, onClose }: { items: LightboxIt
 
   if (!item) return null
   return createPortal(
-    <div ref={ref} className="ws-lightbox" role="dialog" aria-modal="true" aria-label={`Image preview: ${item.name}`} tabIndex={-1}>
+    <div className="ws-lightbox" role="dialog" aria-modal="true" aria-label={`Image preview: ${item.name}`} tabIndex={-1} ref={dialogRef}>
       <div className="ws-lightbox-bar">
         <span className="ws-lightbox-caption wb-ellipsis" title={item.name}>
           {item.name}
         </span>
-        {count > 1 && (
-          <span className="wb-muted wb-small">
+        {several && (
+          <span className="wb-small wb-muted">
             {index + 1} / {count}
           </span>
         )}
         <span className="spacer" />
-        {count > 1 && (
+        {several && (
           <>
-            <IconButton icon={ChevronLeft} label="Previous (←)" onClick={() => go(-1)} />
-            <IconButton icon={ChevronRight} label="Next (→)" onClick={() => go(1)} />
+            <IconButton icon={ChevronLeft} label="Previous (←)" onClick={() => step(-1)} />
+            <IconButton icon={ChevronRight} label="Next (→)" onClick={() => step(1)} />
           </>
         )}
-        <IconButton icon={actual ? Maximize : Scan} label={actual ? 'Fit to window' : 'Actual size (100%)'} active={actual} onClick={() => setActual(!actual)} />
-        <a className="wb-icon-btn" href={item.url} target="_blank" rel="noopener noreferrer" title="Open original" aria-label="Open original">
+        <IconButton icon={actual ? Maximize : Scan} label={actual ? 'Fit to the window' : 'Actual size (100%)'} onClick={toggleZoom} />
+        <a className="wb-icon-btn" href={item.url} target="_blank" rel="noopener noreferrer" title="Open the original" aria-label="Open the original">
           <ExternalLink size={16} />
         </a>
         <a className="wb-icon-btn" href={item.url} download={item.name} title="Download" aria-label="Download">
@@ -78,14 +80,22 @@ export function Lightbox({ items, index, onIndex, onClose }: { items: LightboxIt
         </a>
         <IconButton icon={X} label="Close (Esc)" onClick={onClose} />
       </div>
-      <div className={`ws-lightbox-stage${actual ? ' actual' : ''}`} onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div
+        className={actual ? 'ws-lightbox-stage actual' : 'ws-lightbox-stage'}
+        onClick={(e) => {
+          // Only the empty stage around the image.
+          if (e.target === e.currentTarget) onClose()
+        }}
+      >
         {failed ? (
-          <span className="wb-muted">This image could not be loaded.</span>
+          <div className="ws-lightbox-error" role="alert">
+            This image could not be loaded.
+          </div>
         ) : (
-          <img key={item.url} src={item.url} alt={item.name} onClick={() => setActual(!actual)} onError={() => setFailed(true)} />
+          <img key={itemKey} src={item.url} alt={item.name} draggable={false} onClick={toggleZoom} onError={() => setFailedFor(itemKey)} />
         )}
       </div>
-      <div className="ws-lightbox-note">{count > 1 ? 'Arrow keys to browse · Esc to close' : 'Esc to close'}</div>
+      <div className="ws-lightbox-note">{several ? '← → to browse · Esc to close' : 'Esc to close'}</div>
     </div>,
     document.body,
   )

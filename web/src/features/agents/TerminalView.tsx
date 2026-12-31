@@ -1,6 +1,6 @@
 // The interactive terminal: xterm.js 6 attached to /api/terminals/{id}/ws.
 //
-// Lessons carried over from Mr. Mak (see docs/ARCHITECTURE.md history):
+// What it does and why:
 // * every (re)connection starts with a snapshot: reset(), resize to the server size,
 //   write, then fit and report our size;
 // * the resize is only sent while the view is visible (and again when it becomes

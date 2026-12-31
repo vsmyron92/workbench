@@ -1,5 +1,5 @@
 // 'workspace' tool window: a compact card list for the current project (or Home),
-// pinned first, grouped by category like Mr. Mak's sidebar. Click opens the card;
+// pinned first, then grouped by category. Click opens the card;
 // files dropped on a row become steps.
 
 import { useState } from 'react'

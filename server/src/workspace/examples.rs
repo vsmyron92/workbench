@@ -1,6 +1,6 @@
-//! Example cards: what a first start puts into the Home workspace, like Mr. Mak
-//! Workspace's samples (MIT), and the Sandbox's guide. They are marked `sample`, so the
-//! seven-day archive leaves them alone until the user archives or deletes them.
+//! Example cards: what a first start puts into the Home workspace, and the Sandbox's
+//! guide. They are marked `sample`, so the seven-day archive leaves them alone until the
+//! user archives or deletes them.
 //!
 //! They are added only while the scope has no registry (a first start, or a data
 //! directory from before the examples), so an example the user archived or deleted never
@@ -175,7 +175,7 @@ fn seed_into(scope: &Scope, examples: &[Example]) -> ApiResult<usize> {
     result
 }
 
-/// A registry entry in Mr. Mak's schema.
+/// A registry entry.
 fn entry(ex: &Example, folder: &str, stamp: &str) -> Doc {
     let mut fields = vec![("id", Doc::str(ex.id)), ("title", Doc::str(ex.title)), ("description", Doc::str(ex.description))];
     if let Some(icon) = ex.icon {

@@ -47,6 +47,6 @@ Ask an agent to copy it: “Use the report template from the Home examples for t
 
 ## Cards in a repository
 
-A project whose root holds `workspace/workspace.json`, in Mr. Mak Workspace's format,
+A project whose root holds `workspace/workspace.json`, in Workbench's registry format,
 shows those cards too, next to the ones Workbench keeps. They travel with the repository:
 Workbench only changes their status and pin, and leaves their files to git.

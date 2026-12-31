@@ -681,6 +681,12 @@
   margin: auto;
   cursor: zoom-out;
 }
+.ws-lightbox-error {
+  padding: 12px 16px;
+  border-radius: var(--radius);
+  background: var(--danger-bg);
+  color: var(--fg);
+}
 .ws-lightbox-note {
   padding: 4px;
   color: var(--fg-subtle);
@@ -895,6 +901,14 @@
 }
 .c3d-note {
   padding: 4px 12px 0;
+}
+/* The panes and, over them, the reference image. */
+.c3d-body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
 }
 .c3d-panes {
   display: grid;

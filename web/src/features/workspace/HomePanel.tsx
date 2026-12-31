@@ -1,92 +1,105 @@
-// 'workspace.home' panel: every card of a scope as a grid (Mr. Mak's home, adapted):
-// a pinned section, then one section per category, freshest first. Search digs
-// through the archive; the archive toggle shows the rest.
+// 'workspace.home' panel: the cards of a scope (the project, Home, the Sandbox, or all of them)
+// as a grid of tiles, pinned ones first and the rest by category, with search and
+// the archive; or that scope's trash.
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Archive, LayoutGrid, Pin, Plus, RotateCcw, Search, Trash2, X } from 'lucide-react'
 import { useProjects } from '@/api/queries'
 import type { PanelProps } from '@/shell/types'
 import { useUi } from '@/state/store'
-import { Button, EmptyState, ErrorBox, IconButton, Loading, showMenu } from '@/ui'
+import { Button, EmptyState, ErrorBox, IconButton, Loading, StatusDot, showMenu } from '@/ui'
 import { type WorkspaceCard, useCards, useScopes, useTrash } from './api'
 import { cardMenu, dragHasPayload, dropOnCard, openCard, resetSandbox } from './actions'
-import { ALL, categoryLabel, groupCards, HOME, isProjectless, relativeDay, SANDBOX, visibleCards } from './logic'
+import { ALL, categoryLabel, groupCards, HOME, isProjectless, relativeDay, SANDBOX, statusTone, visibleCards } from './logic'
 import { CardThumb, CategoryIcon, KindIcon } from './parts'
 import { useWsPrefs, useWsUi } from './store'
 import { TrashView } from './TrashView'
 
 export interface HomeParams {
   scope?: string
-  /** Show the Workspace trash instead of the cards. */
   view?: 'trash'
 }
 
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`
+
+// ---------------------------------------------------------------- tile
+
 export function CardTile({ card, showScope }: { card: WorkspaceCard; showScope?: boolean }) {
   const qc = useQueryClient()
-  const [over, setOver] = useState(false)
+  const [dropping, setDropping] = useState(false)
   const kinds = [...new Set(card.steps.map((s) => s.kind))].slice(0, 4)
+  const open = () => openCard(card.scope, card.id, card.title)
+  const accept = (e: DragEvent) => {
+    if (!dragHasPayload(e.dataTransfer)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+    setDropping(true)
+  }
+  const cls = ['ws-tile', card.pinned && 'pinned', card.archived && 'archived', dropping && 'drop'].filter(Boolean).join(' ')
   return (
     <div
+      className={cls}
       role="button"
       tabIndex={0}
-      className={['ws-tile', card.pinned && 'pinned', card.archived && 'archived', over && 'drop'].filter(Boolean).join(' ')}
-      data-card={card.id}
-      onClick={() => openCard(card.scope, card.id, card.title)}
+      title={card.description || card.title}
+      onClick={open}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          openCard(card.scope, card.id, card.title)
-        }
+        if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return
+        e.preventDefault()
+        open()
       }}
       onContextMenu={(e) => showMenu(e, cardMenu(qc, card))}
-      onDragOver={(e) => {
-        if (!dragHasPayload(e.dataTransfer)) return
-        e.preventDefault()
-        e.dataTransfer.dropEffect = 'copy'
-        setOver(true)
+      onDragEnter={accept}
+      onDragOver={accept}
+      onDragLeave={(e) => {
+        // Moving onto a child of the tile is not leaving it.
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false)
       }}
-      onDragLeave={() => setOver(false)}
       onDrop={(e) => {
         e.preventDefault()
-        setOver(false)
+        setDropping(false)
         void dropOnCard(qc, card, e.dataTransfer)
       }}
-      title={card.description || card.title}
     >
       <CardThumb card={card} className="ws-tile-thumb" />
       <div className="ws-tile-body">
         <div className="ws-tile-chips">
           <span className="ws-chip">
-            <CategoryIcon category={card.category} size={12} />
+            <CategoryIcon category={card.category} size={11} />
             {categoryLabel(card.category)}
           </span>
           {card.pinned && (
             <span className="ws-chip accent">
-              <Pin size={11} /> pinned
+              <Pin size={10} />
+              pinned
             </span>
           )}
           {card.origin === 'repo' && (
-            <span className="ws-chip" title="From the project's workspace/workspace.json">
+            <span className="ws-chip" title="From the project's own workspace/workspace.json">
               repo
             </span>
           )}
           <span className="spacer" />
-          <span className={`wb-dot ${card.archived ? '' : card.status === 'done' ? 'accent' : 'success'}`} title={card.archived ? 'archived' : card.status} />
+          <StatusDot tone={card.archived ? 'muted' : statusTone(card.status)} title={card.archived ? 'archived' : card.status} />
         </div>
         <div className="ws-tile-title">{card.title}</div>
         {card.description && <div className="ws-tile-desc">{card.description}</div>}
         <div className="ws-tile-foot">
-          <span className="ws-tile-kinds">
-            {kinds.map((k) => (
-              <KindIcon key={k} kind={k} size={12} />
-            ))}
-          </span>
-          <span>
-            {card.steps.length} step{card.steps.length === 1 ? '' : 's'}
-          </span>
-          <span>·</span>
-          <span title={new Date(card.touchedAt).toLocaleString()}>{relativeDay(card.touchedAt)}</span>
+          {kinds.length > 0 && (
+            <span className="ws-tile-kinds">
+              {kinds.map((k) => (
+                <KindIcon key={k} kind={k} size={12} />
+              ))}
+            </span>
+          )}
+          <span>{plural(card.steps.length, 'step')}</span>
+          {card.touchedAt > 0 && (
+            <>
+              <span>·</span>
+              <span title={new Date(card.touchedAt).toLocaleString()}>{relativeDay(card.touchedAt)}</span>
+            </>
+          )}
           {showScope && (
             <>
               <span>·</span>
@@ -99,7 +112,7 @@ export function CardTile({ card, showScope }: { card: WorkspaceCard; showScope?:
   )
 }
 
-function Section({ title, icon, cards, showScope }: { title: string; icon: React.ReactNode; cards: WorkspaceCard[]; showScope: boolean }) {
+function TileSection({ icon, title, cards, showScope }: { icon: ReactNode; title: string; cards: WorkspaceCard[]; showScope: boolean }) {
   return (
     <section className="ws-section">
       <div className="ws-section-head">
@@ -116,112 +129,218 @@ function Section({ title, icon, cards, showScope }: { title: string; icon: React
   )
 }
 
+// ---------------------------------------------------------------- panel
+
+/** Whether `/` pressed with this focus and target should go to the panel's search box. */
+function slashIsOurs(e: KeyboardEvent, panel: HTMLElement | null): boolean {
+  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented || !panel) return false
+  // Focus elsewhere in the window (another panel, a tool window) is not ours; nothing
+  // focused, or focus on something that holds this panel, is.
+  const focused = document.activeElement
+  if (focused && focused !== document.body && !panel.contains(focused) && !focused.contains(panel)) return false
+  const target = e.target instanceof HTMLElement ? e.target : null
+  if (!target) return true
+  if (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return false
+  return !target.closest('.xterm, .monaco-editor')
+}
+
 export function HomePanel({ params, setParams, setTitle, active }: PanelProps<HomeParams>) {
-  const projectId = useUi((s) => s.projectId)
   const qc = useQueryClient()
-  const { data: projects } = useProjects()
+  const projectId = useUi((s) => s.projectId)
   const scope = params.scope || projectId || HOME
-  const trashView = params.view === 'trash'
+  const inTrash = params.view === 'trash'
   const { data, error, isLoading, refetch } = useCards(scope)
-  const trash = useTrash(scope)
-  const trashCount = trash.data?.items.length ?? 0
-  const [query, setQuery] = useState('')
+  const { data: trash } = useTrash(scope)
+  const { data: projects } = useProjects()
+  const { data: scopeList } = useScopes()
   const showArchived = useWsPrefs((s) => s.showArchived)
   const setShowArchived = useWsPrefs((s) => s.setShowArchived)
+  const [query, setQuery] = useState('')
+  const panelRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
-  const rootRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => setTitle('Workspace'), [setTitle])
+  useEffect(() => {
+    setTitle('Workspace')
+    // Once, on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
-  // "/" focuses search while this panel is the active one, unless the key belongs to
-  // something else: a widget that handled it, or focus in another part of the
-  // window (the files tree's speed search takes "/" too). Focus on the page, in
-  // this panel or on the dock container holding it counts as ours.
   useEffect(() => {
     if (!active) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return
-      const focus = document.activeElement
-      const root = rootRef.current
-      if (focus && focus !== document.body && !(root && (root.contains(focus) || focus.contains(root)))) return
-      const t = e.target as HTMLElement | null
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable || t.closest('.xterm, .monaco-editor'))) return
+      if (!slashIsOurs(e, panelRef.current)) return
       e.preventDefault()
       searchRef.current?.focus()
+      searchRef.current?.select()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [active])
 
-  const scopeOptions = useMemo(() => {
-    const ids = [projectId, !isProjectless(scope) && scope !== ALL ? scope : null].filter((x, i, a): x is string => !!x && a.indexOf(x) === i)
-    return [
-      ...ids.map((id) => ({ id, label: projects?.find((p) => p.id === id)?.name ?? id })),
-      { id: HOME, label: 'Home' },
-      { id: SANDBOX, label: 'Sandbox' },
-      { id: ALL, label: 'All' },
-    ]
-  }, [projectId, projects, scope])
+  // The scope switcher: this project, the project shown if it is another one, Home, the Sandbox, All.
+  const nameOf = (id: string) => projects?.find((p) => p.id === id)?.name ?? id
+  const scopes: { id: string; label: string }[] = []
+  if (projectId) scopes.push({ id: projectId, label: nameOf(projectId) })
+  if (scope !== projectId && !isProjectless(scope) && scope !== ALL) scopes.push({ id: scope, label: nameOf(scope) })
+  scopes.push({ id: HOME, label: 'Home' }, { id: SANDBOX, label: 'Sandbox' }, { id: ALL, label: 'All' })
 
   const cards = data?.cards ?? []
-  const searching = query.trim().length > 0
+  const searching = query.trim() !== ''
   const visible = visibleCards(cards, query, showArchived)
-  const archivedCount = cards.filter((c) => c.archived).length
   const { pinned, groups } = groupCards(visible, searching || showArchived)
-  const activeCount = cards.filter((c) => !c.archived).length
-  const categories = new Set(cards.map((c) => c.category || 'other')).size
+  const archivedCount = cards.filter((c) => c.archived).length
+  const activeCount = cards.filter((c) => !c.archived && c.status === 'active').length
+  const categoryCount = new Set(cards.map((c) => c.category || 'other')).size
+  const trashCount = trash?.items.length ?? 0
+  const showScope = scope === ALL
   const newCard = () => useWsUi.getState().openNewCard(scope === ALL ? projectId ?? HOME : scope)
+
   // A project without cards of its own: Home's (the examples, cards tied to no project) are one click away.
-  const scopes = useScopes()
-  const homeCards = !isProjectless(scope) && scope !== ALL ? (scopes.data?.find((s) => s.id === HOME)?.active ?? 0) : 0
+  const homeCards = !isProjectless(scope) && scope !== ALL ? (scopeList?.find((s) => s.id === HOME)?.active ?? 0) : 0
+
+  let body: ReactNode
+  if (inTrash) {
+    body = <TrashView scope={scope} query={query} />
+  } else if (error) {
+    body = <ErrorBox error={error} onRetry={() => void refetch()} />
+  } else if (isLoading) {
+    body = <Loading label="Loading cards…" />
+  } else {
+    body = (
+      <>
+        <div className="ws-home-sub">
+          <b>{activeCount.toLocaleString()}</b> active · <b>{cards.length.toLocaleString()}</b> {cards.length === 1 ? 'card' : 'cards'} ·{' '}
+          <b>{categoryCount.toLocaleString()}</b> {categoryCount === 1 ? 'category' : 'categories'}
+          {searching && (
+            <span>
+              {' '}
+              · {plural(visible.length, 'match', 'matches')} for “{query.trim()}”, archive included
+            </span>
+          )}
+        </div>
+        {data?.warnings.map((w, i) => (
+          <div key={i} className="ws-warning">
+            {w}
+          </div>
+        ))}
+        {visible.length === 0 ? (
+          searching ? (
+            <EmptyState icon={Search} title="No cards match">
+              The search looks through titles, descriptions, categories and ids, archived cards included.
+            </EmptyState>
+          ) : cards.length ? (
+            <EmptyState
+              icon={Archive}
+              title="Every card here is archived"
+              action={
+                <Button size="small" icon={Archive} onClick={() => setShowArchived(true)}>
+                  Show the archive
+                </Button>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon={LayoutGrid}
+              title="No cards yet"
+              action={
+                <>
+                  <Button size="small" variant="primary" icon={Plus} onClick={newCard}>
+                    New card
+                  </Button>
+                  {homeCards > 0 && (
+                    <Button size="small" icon={LayoutGrid} onClick={() => setParams({ ...params, scope: HOME })}>
+                      Show Home’s {plural(homeCards, 'card')}
+                    </Button>
+                  )}
+                </>
+              }
+            >
+              Cards collect deliverables: reports, documents, image sets, 3D comparisons. Agents add them with the workspace_create_card tool, and files
+              dropped from the project tree onto a card become its steps.
+            </EmptyState>
+          )
+        ) : (
+          <>
+            {pinned.length > 0 && <TileSection icon={<Pin size={13} />} title="Pinned" cards={pinned} showScope={showScope} />}
+            {groups.map((g) => (
+              <TileSection
+                key={g.key}
+                icon={g.key === '__date' ? <Archive size={13} /> : <CategoryIcon category={g.key} size={13} />}
+                title={g.label}
+                cards={g.cards}
+                showScope={showScope}
+              />
+            ))}
+          </>
+        )}
+      </>
+    )
+  }
 
   return (
-    <div className="wb-fill ws-home" ref={rootRef}>
+    <div className="wb-fill ws-home" ref={panelRef}>
       <div className="ws-home-bar">
         <span className="ws-home-title">
           <LayoutGrid size={16} />
           Workspace
         </span>
         <div className="ws-seg" role="tablist" aria-label="Scope">
-          {scopeOptions.map((o) => (
-            <button key={o.id} role="tab" aria-selected={o.id === scope} className={o.id === scope ? 'active' : ''} onClick={() => setParams({ ...params, scope: o.id })}>
-              {o.label}
+          {scopes.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              role="tab"
+              aria-selected={s.id === scope}
+              className={s.id === scope ? 'active' : undefined}
+              onClick={() => setParams({ ...params, scope: s.id })}
+            >
+              {s.label}
             </button>
           ))}
         </div>
-        <span className="spacer" />
         <label className="ws-search">
           <Search size={14} />
           <input
             ref={searchRef}
             value={query}
-            placeholder={trashView ? 'Search the trash  ( / )' : 'Search cards  ( / )'}
-            aria-label={trashView ? 'Search the trash' : 'Search cards'}
+            placeholder={inTrash ? 'Search the trash (press /)' : 'Search cards (press /)'}
+            aria-label={inTrash ? 'Search the trash' : 'Search cards'}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                setQuery('')
-                e.currentTarget.blur()
-              }
+              if (e.key !== 'Escape') return
+              setQuery('')
+              e.currentTarget.blur()
             }}
           />
-          {query && <IconButton icon={X} size="small" label="Clear search" onClick={() => setQuery('')} />}
+          {query && (
+            <IconButton
+              icon={X}
+              size="small"
+              label="Clear the search"
+              onClick={() => {
+                setQuery('')
+                searchRef.current?.focus()
+              }}
+            />
+          )}
         </label>
-        {!trashView && (
-          <Button size="small" variant={showArchived ? 'primary' : 'default'} icon={Archive} onClick={() => setShowArchived(!showArchived)} title="Cards archived by hand or untouched for 7 days">
-            Archive{archivedCount ? ` (${archivedCount})` : ''}
+        <span className="spacer" />
+        {!inTrash && (
+          <Button
+            size="small"
+            variant={showArchived ? 'primary' : 'default'}
+            icon={Archive}
+            aria-pressed={showArchived}
+            title="Archived cards: archived by hand, or not touched for 7 days (pinned cards stay). Click to show or hide them."
+            onClick={() => setShowArchived(!showArchived)}
+          >
+            Archive{archivedCount ? ` (${archivedCount.toLocaleString()})` : ''}
           </Button>
         )}
-        <Button
-          size="small"
-          variant={trashView ? 'primary' : 'default'}
-          icon={trashView ? LayoutGrid : Trash2}
-          onClick={() => setParams({ ...params, view: trashView ? undefined : 'trash' })}
-          title={trashView ? 'Back to the cards' : 'Deleted cards, restorable until you empty the trash'}
-        >
-          {trashView ? 'Cards' : `Trash${trashCount ? ` (${trashCount})` : ''}`}
+        <Button size="small" icon={inTrash ? LayoutGrid : Trash2} onClick={() => setParams({ ...params, view: inTrash ? undefined : 'trash' })}>
+          {inTrash ? 'Cards' : `Trash${trashCount ? ` (${trashCount.toLocaleString()})` : ''}`}
         </Button>
-        {scope === SANDBOX && !trashView && (
+        {scope === SANDBOX && !inTrash && (
           <Button size="small" icon={RotateCcw} onClick={() => void resetSandbox(qc)} title="Move every card to the trash and bring the guide card back">
             Reset
           </Button>
@@ -231,70 +350,7 @@ export function HomePanel({ params, setParams, setTitle, active }: PanelProps<Ho
         </Button>
       </div>
       <div className="wb-scroll ws-home-scroll">
-        {trashView ? (
-          <div className="ws-home-inner">
-            <TrashView scope={scope} query={query} />
-          </div>
-        ) : error ? (
-          <ErrorBox error={error} onRetry={() => void refetch()} />
-        ) : isLoading ? (
-          <Loading label="Loading cards…" />
-        ) : (
-          <div className="ws-home-inner">
-            <div className="ws-home-sub">
-              <b>{activeCount}</b> active · <b>{cards.length}</b> card{cards.length === 1 ? '' : 's'} · <b>{categories}</b> categor{categories === 1 ? 'y' : 'ies'}
-              {searching && (
-                <span>
-                  {' '}
-                  · {visible.length} match{visible.length === 1 ? '' : 'es'} for “{query.trim()}”, archive included
-                </span>
-              )}
-            </div>
-            {data?.warnings.map((w) => (
-              <div key={w} className="ws-warning">
-                {w}
-              </div>
-            ))}
-            {pinned.length > 0 && <Section title="Pinned" icon={<Pin size={14} />} cards={pinned} showScope={scope === ALL} />}
-            {groups.map((g) => (
-              <Section
-                key={g.key}
-                title={g.label}
-                icon={g.key === '__date' ? <Archive size={14} /> : <CategoryIcon category={g.key} size={14} />}
-                cards={g.cards}
-                showScope={scope === ALL}
-              />
-            ))}
-            {visible.length === 0 &&
-              (searching ? (
-                <EmptyState icon={Search} title="No cards match">
-                  Search covers titles, descriptions, categories and the archive.
-                </EmptyState>
-              ) : cards.length > 0 ? (
-                <EmptyState icon={Archive} title="Everything here is archived" action={<Button size="small" onClick={() => setShowArchived(true)}>Show the archive</Button>} />
-              ) : (
-                <EmptyState
-                  icon={LayoutGrid}
-                  title="No cards yet"
-                  action={
-                    <>
-                      <Button size="small" variant="primary" icon={Plus} onClick={newCard}>
-                        New card
-                      </Button>
-                      {homeCards > 0 && (
-                        <Button size="small" icon={LayoutGrid} onClick={() => setParams({ ...params, scope: HOME })}>
-                          Show Home’s {homeCards} card{homeCards === 1 ? '' : 's'}
-                        </Button>
-                      )}
-                    </>
-                  }
-                >
-                  Cards collect deliverables: reports, documents, image sets, 3D comparisons. Agents add them with the
-                  workspace_create_card tool; you can drop files from the project tree onto a card.
-                </EmptyState>
-              ))}
-          </div>
-        )}
+        <div className="ws-home-inner">{body}</div>
       </div>
     </div>
   )

@@ -6,7 +6,7 @@ Workbench is an AI-centric developer workspace. Claude Code sessions sit at the 
 - Confluence and Jira;
 - the running local, staging and production apps.
 
-The goal is to stop switching between CLion, Atlassian and GitLab tabs. It is a generalization of Mr. Mak Workspace (Windows, Tauri + Node) to any project, running on Linux first and usable remotely from a phone.
+The goal is to stop switching between CLion, Atlassian and GitLab tabs. It works with any project, runs on Linux first and is usable remotely from a phone.
 
 ## Process model
 
@@ -72,7 +72,7 @@ server/            Rust crate `workbench`
                      isolated world; keys), device routes and the page socket (routes), MCP browser_* tools (tools)
   src/gitlab/        SLICE gitlab: MRs, pipelines, jobs, envs, issues, registry
   src/github/        SLICE github: PRs, Actions runs/jobs/logs, issues, releases
-  src/workspace/     SLICE workspace: Mr. Mak-style deliverable cards and Home examples, sandboxed report serving, trash
+  src/workspace/     SLICE workspace: deliverable cards and Home examples, sandboxed report serving, trash
   src/forge.rs       core: GitLab/GitHub dispatch (commit_ci_status) for forge-agnostic features
   src/atlassian/     SLICE atlassian: Confluence + Jira
   src/apps/          SLICE apps: run configurations, environments, auto-detection
@@ -752,7 +752,7 @@ The global `[github]` config holds `host` and a `token` secret name; without a t
 repositories work, unauthenticated. Repository layers follow the same trust rules as GitLab:
 an empty `repo.github.token` means the global token, used only when the host matches.
 
-**Workspace (deliverable cards).** Adapted from Mr. Mak Workspace (MIT) for any project. A scope is
+**Workspace (deliverable cards).** A scope is
 a project id, `home` or `wb-sandbox` (neither is tied to a project). No project gets the id `home`, `wb-sandbox`
 or `all` (the home panel's "All" view): the registry reserves them, so a directory called `home` is project `home-2`.
 - **Sandbox** (`wb-sandbox`, `projects::SANDBOX_ID`, shown as "Sandbox"): a playground scope for documents,
@@ -761,9 +761,9 @@ or `all` (the home panel's "All" view): the registry reserves them, so a directo
   guide with a playground report that checks live what a sandboxed report can reach (inline script yes; cookies,
   storage, the parent page and `/api` no). `POST /api/workspace/wb-sandbox/reset` (any other scope: 400) moves every
   card to the trash (Restore works) and adds the guide card again. Agents of any project may name it as `scope`
-  (`scope_for`). The UI: a Sandbox tab beside Project and Home in the tool window and the phone list, in the home
+  (`pick_scope`). The UI: a Sandbox tab beside Project and Home in the tool window and the phone list, in the home
   panel's scope bar and in the New card dialog, with Reset (confirmed) in the toolbar.
-- **Where cards live.** `data_dir/workspace/<scope>/workspace.json` in Mr. Mak's schema
+- **Where cards live.** `data_dir/workspace/<scope>/workspace.json` with this schema
   (`{entities:[{id,title,description,icon?,type,category,created,updated?,folder,steps:[{name,path,viewer?}],
   defaultStep?,status,pinned?,sample?}]}`); files in `data_dir/workspace/<scope>/<YYYY-MM-DD_slug>/`, so
   repositories stay clean. Every scope gets `_shared/report.css` and `report.js` (dark report styles and
@@ -776,7 +776,7 @@ or `all` (the home panel's "All" view): the registry reserves them, so a directo
   right before a plain rename is the last one. A registry that does not parse is never overwritten. Our registries use UTC timestamps; `updated` is bumped on any change.
 - **Lists** sort pinned first, then by freshness (`updated ?? created`, newest first); a card is
   `archived` when its status says so or it was not touched for 7 days (unless pinned or a sample).
-- **Mr. Mak compatibility.** A project whose root has `workspace/workspace.json` also shows those cards,
+- **Repository cards.** A project whose root has `workspace/workspace.json` also shows those cards,
   as origin `repo` with id `repo:<id>`. They are repository content: folders must be one plain path
   component, paths are contained, and only `status`, `pinned` and `updated` (a local day) are written
   back, with the same compare-and-swap. Steps, files and deletion stay with the repository.
@@ -797,7 +797,8 @@ or `all` (the home panel's "All" view): the registry reserves them, so a directo
   it or inside a project root (then copied in under a free name, never through an existing entry such
   as a symlink an agent planted in its card folder; the UI may use any project, an agent only its own).
   Viewers: `auto` (by extension; a folder is a gallery, a `.glb` opens in the 3D viewer), `html`,
-  `markdown`, `image`, `gallery`, `compare3d` (Mr. Mak's manifest), `pdf`, `video`, `audio`, `text`.
+  `markdown`, `image`, `gallery`, `compare3d` (a JSON manifest of tests, each listing models to
+  compare), `pdf`, `video`, `audio`, `text`.
 - **Sandboxed content.** Card files are served only from capability URLs `/view/<grant>/<folder>/<path>`.
   A grant (random, in memory, 12 h, reused while it has an hour left) is minted by an authenticated call
   (`…/grant`, or embedded as `base` in every card with its `grantExpiresAt`; the UI refetches cards
@@ -808,7 +809,7 @@ or `all` (the home panel's "All" view): the registry reserves them, so a directo
   (the report's own opaque-origin fetches of its files; never credentials). Without `allow-same-origin`
   a report cannot read Workbench's cookies or storage, reach its parent, or read `/api` (verified in
   headless Chrome: the session cookie is not even sent). Dotfiles and credential names are refused,
-  paths are resolved with symlink containment, ranges are served, and HTML gets Mr. Mak's prelude (dark
+  paths are resolved with symlink containment, ranges are served, and HTML gets a small prelude (dark
   scrollbars, external links) inserted after `<head>`, the doctype or the BOM. The UI frames reports with
   the same sandbox attribute. Popups a report opens stay sandboxed (no `allow-popups-to-escape-sandbox`:
   an escaped popup could run Workbench on its own origin with a URL the report chose, e.g. `/#wbk=…`).

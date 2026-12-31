@@ -1,10 +1,10 @@
 //! Live updates: agents and repositories change registries and card files behind our
 //! back. One debounced watcher covers `data_dir/workspace` (recursively) and every
-//! project's Mr. Mak `workspace/` directory, and turns changes into
+//! project's `workspace/` directory that holds a registry, and turns changes into
 //! `workspace.changed {scope, cardId?}` events.
 //!
 //! Directories are watched, not the registry files: an atomic save replaces the
-//! file's inode, and a watch on the old inode goes quiet (the Mr. Mak lesson).
+//! file's inode, and a watch on the old inode goes quiet.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -24,7 +24,7 @@ const MAX_CARDS_PER_BATCH: usize = 50;
 #[derive(Default)]
 pub struct Watcher {
     deb: Mutex<Option<Deb>>,
-    /// `<project root>/workspace` → project id, for projects with a Mr. Mak registry.
+    /// `<project root>/workspace` → project id, for projects with a registry of their own.
     repos: Mutex<HashMap<PathBuf, String>>,
 }
 
@@ -105,7 +105,7 @@ fn mentions_registry(data: &serde_json::Value) -> bool {
         || data.get("overflow").and_then(|o| o.as_bool()).unwrap_or(false)
 }
 
-/// Watch exactly the repositories that have a Mr. Mak registry.
+/// Watch exactly the repositories that have a registry of their own.
 fn sync_repos(state: &AppState) {
     let want: HashMap<PathBuf, String> = state
         .projects

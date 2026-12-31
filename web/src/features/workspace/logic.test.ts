@@ -165,7 +165,7 @@ describe('links', () => {
 })
 
 describe('3D manifests', () => {
-  it("maps Mr. Mak's quads to the wireframe and drops unknown modes", () => {
+  it('maps quads to the wireframe and drops unknown modes', () => {
     expect(manifestMode('quads')).toBe('wire')
     expect(manifestMode('pbr')).toBe('pbr')
     expect(manifestMode('sparkles')).toBeUndefined()

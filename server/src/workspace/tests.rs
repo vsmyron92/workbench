@@ -1,5 +1,5 @@
 //! The slice against a real AppState and router: REST, MCP tool handlers, the
-//! sandboxed `/view` server and Mr. Mak registry compatibility. Temp dirs only.
+//! sandboxed `/view` server and repository registries. Temp dirs only.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
@@ -10,7 +10,7 @@ use crate::app::AppState;
 use crate::config::{GlobalConfig, Paths};
 use crate::mcp::{McpCtx, ToolOutput};
 
-const MRMAK_REGISTRY: &str = r#"{
+const REPO_REGISTRY: &str = r#"{
   "entities": [
     {
       "id": "my-dream-game",
@@ -51,7 +51,7 @@ async fn setup() -> Env {
     let ws = project.join("workspace");
     std::fs::create_dir_all(ws.join("2026-09-15_my-dream-game")).unwrap();
     std::fs::create_dir_all(ws.join("_shared")).unwrap();
-    std::fs::write(ws.join("workspace.json"), MRMAK_REGISTRY).unwrap();
+    std::fs::write(ws.join("workspace.json"), REPO_REGISTRY).unwrap();
     std::fs::write(ws.join("2026-09-15_my-dream-game/index.html"), "<!doctype html><html><head><link href=\"../_shared/report.css\" rel=\"stylesheet\"></head><body><img src=\"hero.png\"></body></html>").unwrap();
     std::fs::write(ws.join("2026-09-15_my-dream-game/hero.png"), b"\x89PNG0123456789").unwrap();
     std::fs::write(ws.join("2026-09-15_my-dream-game/.env"), "SECRET=1").unwrap();
@@ -316,7 +316,7 @@ async fn a_project_named_home_keeps_its_own_scope() {
     let repo = dir.path().join("x/home");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::create_dir_all(repo.join("workspace/2026-09-15_my-dream-game")).unwrap();
-    std::fs::write(repo.join("workspace/workspace.json"), MRMAK_REGISTRY).unwrap();
+    std::fs::write(repo.join("workspace/workspace.json"), REPO_REGISTRY).unwrap();
     let paths = Paths { config_dir: dir.path().join("config"), data_dir: dir.path().join("data") };
     std::fs::create_dir_all(&paths.config_dir).unwrap();
     std::fs::create_dir_all(&paths.data_dir).unwrap();
@@ -355,7 +355,7 @@ async fn legacy_trash_moves_out_of_the_watched_tree() {
 }
 
 #[tokio::test]
-async fn mrmak_cards_are_merged_and_only_status_pin_are_written() {
+async fn repo_cards_are_merged_and_only_status_pin_are_written() {
     let env = setup().await;
     let (_, list) = env.json(Method::GET, "/api/workspace/proj/cards", None).await;
     let cards = list["cards"].as_array().unwrap();
@@ -376,7 +376,7 @@ async fn mrmak_cards_are_merged_and_only_status_pin_are_written() {
     let text = std::fs::read_to_string(env.project.join("workspace/workspace.json")).unwrap();
     assert!(text.contains("\"status\": \"done\"") && text.contains("\"pinned\": false"));
     assert!(text.contains("\"folder\": \"../../etc\""), "entries we cannot use are preserved");
-    // Key order is Mr. Mak's, not alphabetical.
+    // Key order is the file's own, not alphabetical.
     assert!(text.find("\"id\"").unwrap() < text.find("\"title\"").unwrap());
     assert!(text.find("\"steps\"").unwrap() < text.find("\"status\"").unwrap());
 }

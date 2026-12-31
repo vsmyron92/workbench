@@ -5,7 +5,7 @@
 //! * A **scope** is `home` or a project id. Its cards live in
 //!   `data_dir/workspace/<scope>/workspace.json`, their files in
 //!   `data_dir/workspace/<scope>/<folder>/` (repositories stay clean).
-//! * A project whose root has a Mr. Mak `workspace/workspace.json` also shows those
+//! * A project whose root has a `workspace/workspace.json` of its own also shows those
 //!   cards (origin `repo`, id `repo:<id>`). They are repository content, so untrusted:
 //!   folders and paths are validated like any client path, and only `status`,
 //!   `pinned` and `updated` are ever written back.
@@ -81,7 +81,7 @@ impl Scope {
         self.dir.join("workspace.json")
     }
 
-    /// `<root>/workspace` when the project root holds a Mr. Mak registry.
+    /// `<root>/workspace` when the project root holds a registry of its own.
     pub fn repo_dir(&self) -> Option<PathBuf> {
         let dir = self.project.as_ref()?.root.join("workspace");
         dir.join("workspace.json").is_file().then_some(dir)
@@ -213,7 +213,7 @@ pub fn top_up_shared(shared: &Path) -> ApiResult<()> {
 pub enum Origin {
     /// Our own registry in the data dir.
     Workbench,
-    /// A repository's Mr. Mak `workspace/workspace.json` (read-only but status/pin).
+    /// A repository's own `workspace/workspace.json` (read-only but status/pin).
     Repo,
 }
 
@@ -1636,7 +1636,7 @@ mod tests {
         patch_card(&loc, CardPatch { status: Some("done".into()), pinned: Some(true), ..Default::default() }).unwrap();
         let text = std::fs::read_to_string(dir.path().join("workspace.json")).unwrap();
         assert!(text.contains("\"status\": \"done\"") && text.contains("\"pinned\": true"));
-        // Mr. Mak's own format: a local day, placed after `created`.
+        // A repository registry gets a local day, placed after `created`.
         assert!(text.contains(&format!("\"updated\": \"{}\"", model::local_day())));
         assert!(text.find("\"created\"").unwrap() < text.find("\"updated\"").unwrap());
         assert!(text.find("\"updated\"").unwrap() < text.find("\"folder\"").unwrap());

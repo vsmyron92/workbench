@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Workspace:** the card registry, the sandboxed report server, the `workspace_*` agent tools,
+  the shared report style and image viewer, the home grid, the image preview and the 3D
+  comparison viewer are rewritten. Registries, manifests, reports and the tools' arguments work
+  as before. What changes: `workspace_write_file` refuses an encoding other than `utf8` or
+  `base64` instead of writing the text as it is, and accepts base64 with line breaks; a 3D
+  manifest may name only files on Workbench's own server (a model, logo or reference image
+  elsewhere shows an error in its pane); the 3D viewer's normal map, roughness and metalness
+  views show the stored values; a special file in a card folder (such as a named pipe) is not
+  served. Existing scopes keep the `_shared/report.css` and `report.js` they have: delete them
+  to get the new ones.
+
 ## 0.27.0 - 2026-12-17
 
 Workbench's browser fills pages with the passwords, usernames and addresses saved in your Chrome (see "Saved
@@ -1069,8 +1082,8 @@ First public release.
   previews and gated deploys, dev containers, a Services window for Docker and a Database
   window for PostgreSQL.
 - **Workspace:** deliverable cards with sandboxed reports, galleries, PDFs and 3D
-  comparisons, compatible with Mr. Mak Workspace's registry; four example cards in Home
-  on the first start.
+  comparisons, also read from a repository's own `workspace/workspace.json`; four example
+  cards in Home on the first start.
 - **Phone:** an installable app with its own tabs and push notifications.
 
 **Install:** Linux x86_64 (glibc 2.35 or newer): unpack

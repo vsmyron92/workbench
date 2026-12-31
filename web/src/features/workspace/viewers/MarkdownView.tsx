@@ -2,7 +2,7 @@
 // Edit mode (Monaco) that saves against the file's revision. A save over a file
 // that changed on disk is a conflict: the draft stays, and the user reloads or
 // saves anyway (the previous version is backed up on the server).
-// Drafts live in the Workspace store, not in this component (as in Mr. Mak): a
+// Drafts live in the Workspace store, not in this component: a
 // step switch, an agent opening another step, or a reload keep them.
 
 import { useEffect, useRef, useState } from 'react'

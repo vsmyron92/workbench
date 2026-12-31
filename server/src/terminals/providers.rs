@@ -212,7 +212,7 @@ impl ProviderKind {
     /// burst guard) swallow an Enter that arrives with the paste.
     pub fn submit_delay_ms(self) -> u64 {
         match self {
-            // Mr. Mak found 500 ms necessary for Codex after a resume.
+            // Codex needs 500 ms after a resume.
             Self::Codex | Self::Kimi | Self::Gemini => 500,
             Self::Claude | Self::Aider | Self::Custom => 300,
         }

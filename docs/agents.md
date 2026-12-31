@@ -173,8 +173,8 @@ reach the page around them, or call its API. Reports that link `../_shared/repor
 and `../_shared/report.js` and set `data-wb-report="document"` on `<html>` get the
 standard dark look and a click-to-zoom image lightbox. The **Hand work to an agent**
 example in Home has prompts to try and a report template that uses all of it. A
-repository with a `workspace/workspace.json` in Mr. Mak Workspace's format shows those
-cards too.
+repository with its own `workspace/workspace.json` (the same registry format) shows
+those cards too.
 
 **Charts and live dashboards.** Reports can draw charts with Chart.js, which Workbench serves
 to them (`../_shared/chart.umd.js`, then `../_shared/report-charts.js` for the dark look and
