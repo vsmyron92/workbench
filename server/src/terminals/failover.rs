@@ -39,12 +39,17 @@ pub struct Switched {
 
 /// The values of a request that make sense for another account (`to`) when it replaces the
 /// one asked for (`from`). A model name belongs to one server, so it is dropped unless both
-/// are the vendor's; a permission mode belongs to one CLI. The Avatar option stays whatever the
+/// are the vendor's (a hosted API of another service has its own models and efforts); a permission mode belongs to one CLI. The Avatar option stays whatever the
 /// CLI: every kind can have an avatar.
 pub fn carry_request(req: &mut AgentRequest, from: &Provider, to: &Provider) {
     let same_kind = from.kind == to.kind;
-    if !same_kind || from.local.is_some() || to.local.is_some() {
+    let service = |p: &Provider| p.api.as_ref().map(|a| (a.service.trim().to_lowercase(), a.url.trim().to_string())).filter(|(s, _)| s != "anthropic");
+    if !same_kind || from.local.is_some() || to.local.is_some() || service(from) != service(to) {
         req.model = None;
+        req.effort = None;
+    }
+    // An effort chosen inside the session need not be one a session can be started with (Codex, Aider).
+    if req.effort.as_deref().is_some_and(|e| !to.efforts_for(req.model.as_deref()).contains(&e)) {
         req.effort = None;
     }
     if !same_kind {
@@ -317,6 +322,7 @@ impl Terminals {
 
     async fn switch_account_now(&self, state: &AppState, id: &str, to: Option<&str>, transfer: Option<Transfer>) -> Result<TerminalInfo, ApiError> {
         let entry = self.require(id)?;
+        self.catch_up_options(state, &entry).await;
         let cfg = state.config.read().agents.clone();
         let (pid, session_id, project_id, cwd, title, last_message, known_file, in_container, launch) = {
             let rec = entry.rec.lock();
@@ -330,8 +336,8 @@ impl Terminals {
                 a.last_message.clone(),
                 rec.transcript_path.clone().map(PathBuf::from),
                 super::in_container(&rec.info),
-                // What was asked for when it started, not what the CLI reports now (its
-                // display name of a model, the permission mode "default").
+                // What was asked for when it started and changed since (`options`), not what the CLI
+                // reports now (its display name of a model, the permission mode "default").
                 rec.launch.clone().unwrap_or_default(),
             )
         };
@@ -366,7 +372,7 @@ impl Terminals {
             // Never loosened by a move: an account without the mode refuses the session instead of starting it open.
             restricted: launch.restricted.then_some(true),
             // A preference, unlike `restricted`: a move to another CLI just leaves it behind (`carry_request`).
-            ultracode: launch.ultracode.then_some(true),
+            ultracode: if launch.ultracode_off { Some(false) } else { launch.ultracode.then_some(true) },
             // Every CLI can have an avatar, so the option goes along to any of them, unless avatars were
             // switched off since (asking for one then would refuse the move).
             avatar: (launch.avatar && crate::avatar::enabled(state)).then_some(true),
@@ -573,6 +579,20 @@ mod tests {
         assert_eq!((r.model, r.effort, r.permission_mode.as_deref(), r.remote_control), (None, None, Some("plan"), None));
         assert_eq!(r.ultracode, Some(true), "it is still Claude Code");
         assert_eq!((r.avatar, r.moved_from.as_deref()), (Some(true), Some("0a297845bc8b")));
+        // Nor does a hosted API of another service take the vendor's model or effort: what the user picked
+        // in the session would refuse the move, or run on another model than the account's.
+        let mut hosted = claude.clone();
+        hosted.api = Some(crate::config::global::ApiConfig { service: "deepseek".into(), ..Default::default() });
+        let mut r = asked();
+        carry_request(&mut r, &claude, &hosted);
+        assert_eq!((r.model, r.effort, r.permission_mode.as_deref()), (None, None, Some("plan")));
+        let mut r = asked();
+        carry_request(&mut r, &hosted, &hosted);
+        assert_eq!((r.model.as_deref(), r.effort.as_deref()), (Some("opus"), Some("high")));
+        // A level only the CLI itself knows, chosen inside the session, would refuse the move.
+        let mut r = AgentRequest { model: Some("m".into()), effort: Some("ultra".into()), ..Default::default() };
+        carry_request(&mut r, &codex, &codex);
+        assert_eq!((r.model.as_deref(), r.effort), (Some("m"), None));
         // Another CLI takes none of it.
         let mut r = asked();
         carry_request(&mut r, &claude, &codex);

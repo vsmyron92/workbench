@@ -5295,7 +5295,7 @@ dependencies = [
 
 [[package]]
 name = "workbench"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "aes",
  "aes-gcm",

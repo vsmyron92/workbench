@@ -34,6 +34,8 @@ pub struct AgentRt {
     /// The account is priced from its transcript (`usage_cost_usd`), so the CLI's own
     /// cost estimate — priced for another vendor's models — is ignored.
     pub cost_managed: bool,
+    /// Claude Code: following what the user changes inside the session (`options`).
+    pub options: super::options::Watch,
     /// The startup "trust this folder?" dialog is on screen (no hook reports it).
     pub trust_prompt: bool,
     /// Codex: rollout event bookkeeping.

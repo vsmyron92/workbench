@@ -25,6 +25,7 @@ use super::activity::Activity;
 use super::hooks::{self, AgentRt};
 use super::memory;
 use super::models;
+use super::options;
 use super::peers;
 use super::permission;
 use super::providers::{self, Continue, LaunchArgs, Provider, ProviderKind};
@@ -197,6 +198,9 @@ pub fn build_argv(
     if l.remote_control {
         push(&["--remote-control"]);
     }
+    if l.can_bypass && !l.restricted && l.permission_mode.as_deref() != Some("bypassPermissions") {
+        push(&["--allow-dangerously-skip-permissions"]);
+    }
     if l.restricted {
         push(&["--restricted"]);
     }
@@ -258,6 +262,8 @@ pub fn session_settings(hook_url: &str, token: &str, helper: Option<&str>, statu
 pub fn launch_settings(settings: &mut Value, l: &AgentLaunch, avatar: bool) {
     if l.ultracode {
         settings["ultracode"] = Value::Bool(true);
+    } else if l.ultracode_off {
+        settings["ultracode"] = Value::Bool(false);
     }
     if avatar {
         settings["permissions"] = json!({ "allow": crate::avatar::PREALLOWED });
@@ -479,6 +485,9 @@ pub fn resolve_launch(provider: &Provider, cfg: &AgentsConfig, project: &Project
         remote_control: claude && provider.local.is_none() && provider.api.is_none() && req.remote_control.unwrap_or(pa.remote_control || cfg.remote_control),
         restricted,
         ultracode,
+        // Switched off in the session this one continues (an account move).
+        ultracode_off: claude && req.ultracode == Some(false),
+        can_bypass: false,
         // Every CLI can have an avatar (with Workbench's tools, or with a command it runs): no kind refuses it.
         avatar: req.avatar == Some(true),
         add_dirs,
@@ -1080,6 +1089,7 @@ impl Terminals {
             launch: Some(launch.clone()),
             title_locked: launch.name.is_some(),
             transcript_path: None,
+            options_read: None,
             was_running: false,
             aider_history: None,
         };
@@ -1183,6 +1193,7 @@ impl Terminals {
             let r = entry.rec.lock();
             r.info.agent.as_ref().map(|a| (a.provider, a.session_id.clone())).unwrap_or_default()
         };
+        self.catch_up_options(state, entry).await;
         let cont = if kind.resumes() && providers::valid_session_id(kind, &session_id) { Continue::Resume(session_id) } else { Continue::New };
         // Whether the session has an avatar now is its record's to say, not the option it was started
         // with: a device may have given it one since, or turned it off. With one, Claude Code may call
@@ -1191,6 +1202,38 @@ impl Terminals {
         let id = entry.id.clone();
         let own = ask_avatars(state, move |s| crate::avatar::active(s, &id).then(|| crate::avatar::carried(s, &id)).flatten()).await.flatten();
         self.launch_agent(state, entry, cont, None, true, true, brief_at_restart(own)).await
+    }
+
+    /// Before the session is started again: the options its user changed that were not seen while it
+    /// ran (`options::missed`): the last records before a crash, those the CLI writes as it is stopped,
+    /// and every change of a session last started by a Workbench that did not follow them. A dev
+    /// container's transcript is out of reach, and Gemini and Aider leave no record of theirs.
+    pub(super) async fn catch_up_options(&self, state: &AppState, entry: &Entry) {
+        let (path, from, launch, kind, session_id) = {
+            let r = entry.rec.lock();
+            let Some((kind, session_id)) = r.info.agent.as_ref().map(|a| (a.provider, a.session_id.clone())) else { return };
+            let (Some(path), Some(launch), true) = (r.transcript_path.clone(), r.launch.clone(), matches!(kind, ProviderKind::Claude | ProviderKind::Codex)) else { return };
+            let from = match &r.options_read {
+                Some(to) if to.path == path => options::From::Offset(to.offset),
+                _ => options::From::Time(r.info.created_at),
+            };
+            (path, from, launch, kind, session_id)
+        };
+        let cfg = state.config.read().agents.clone();
+        let Ok(provider) = find_provider(&cfg, Some(launch.provider.as_deref().unwrap_or("claude"))) else { return };
+        if kind == ProviderKind::Codex {
+            let Ok(Ok(events)) = tokio::task::spawn_blocking(move || options::missed_codex(Path::new(&path), from)).await else { return };
+            let mut watch = options::Watch::new(&provider, &launch);
+            self.update(entry, |r| follow_codex(r, &mut watch, &session_id, &events));
+            return;
+        }
+        let changes = match tokio::task::spawn_blocking(move || options::missed(Path::new(&path), from)).await {
+            Ok(Ok(c)) => c,
+            // No transcript: the session never had a turn.
+            _ => return,
+        };
+        let mut watch = options::Watch::new(&provider, &launch);
+        self.update(entry, |r| follow_options(r, &mut watch, changes));
     }
 
     /// `restarted`: the terminal's conversation continues (a restart or a restore). `avatar`: the
@@ -1428,8 +1471,10 @@ impl Terminals {
         let display = display_argv(&argv, &[settings_path.display().to_string(), mcp_path.display().to_string()]);
         let session_id = session.id().to_string();
         let tp = transcript_path.display().to_string();
+        let options = options::Watch::new(&provider, &launch);
         self.update(entry, |r| {
             r.info.argv = display;
+            r.options_read = start_offset.map(|offset| options::ReadTo { path: tp.clone(), offset });
             r.transcript_path = Some(tp);
             if let Some(a) = r.info.agent.as_mut() {
                 a.session_id = session_id;
@@ -1443,7 +1488,7 @@ impl Terminals {
             }
             true
         });
-        *entry.rt.lock() = AgentRt::default();
+        *entry.rt.lock() = AgentRt { options, ..Default::default() };
         let spec = pty::LaunchSpec { argv, cwd, env, cols: 0, rows: 0, redact: vec![] };
         self.launch(state, entry, spec, true).await?;
         spawn_tail(state, entry, transcript_path, start_offset);
@@ -1541,7 +1586,9 @@ impl Terminals {
             }
             true
         });
-        *entry.rt.lock() = AgentRt::default();
+        // Its hooks name the permission mode and its screen shows ultracode; effort and the model are
+        // only in the transcript and the status line, which stay in the container.
+        *entry.rt.lock() = AgentRt { options: options::Watch::new(&provider, &launch), ..Default::default() };
         let spec = pty::LaunchSpec { argv, cwd, env, cols: 0, rows: 0, redact: vec![] };
         self.launch(state, entry, spec, true).await?;
         // Nothing to tail on this computer; the loop still watches the startup.
@@ -1620,10 +1667,13 @@ impl Terminals {
             _ => String::new(),
         };
         let now = util::now_ms();
+        let options = options::Watch::new(&provider, &launch);
         self.update(entry, |r| {
             r.info.argv = display;
             r.transcript_path = rollout.as_ref().map(|p| p.display().to_string());
+            r.options_read = r.transcript_path.clone().zip(offset).map(|(path, offset)| options::ReadTo { path, offset });
             if let Some(a) = r.info.agent.as_mut() {
+                a.permission_mode = launch.permission_mode.clone();
                 a.session_id = session_id.clone();
                 a.state = AgentState::Starting;
                 a.attention = None;
@@ -1635,6 +1685,7 @@ impl Terminals {
             pending_since: session_id.is_empty().then_some(now),
             fork_of: fork_of.clone(),
             home: Some(home.clone()),
+            options,
             ..Default::default()
         };
         let spec = pty::LaunchSpec { argv, cwd, env, cols: 0, rows: 0, redact: vec![] };
@@ -1716,12 +1767,16 @@ impl Terminals {
         let new = cont == Continue::New && !restores;
         new_conversation(state, entry, restarted, new, prompt.is_none() && again.is_some()).await;
         let prompt = told_again(prompt, again.filter(|_| new), kind, container.is_some());
+        // Kimi Code restores its model, effort, permission and plan mode from the session (its `wire.jsonl`),
+        // and a flag would undo what the user changed since; it has none for going back to asking.
+        let restores_own = kind == ProviderKind::Kimi && restarted && matches!(cont, Continue::Resume(_));
         // Aider names the server in the model (`ollama_chat/qwen3`).
-        let model = api.as_ref().and_then(|a| a.model.as_deref()).or(local.as_ref().map(|l| l.model.as_str())).or(launch.model.as_deref());
+        let model = api.as_ref().and_then(|a| a.model.as_deref()).or(local.as_ref().map(|l| l.model.as_str())).or(launch.model.as_deref().filter(|_| !restores_own));
         let args = LaunchArgs {
             model,
-            effort: None,
-            permission: launch.permission_mode.as_deref().and_then(|m| provider.permission_preset(m)),
+            // Only as set inside an Aider session (`options`): none of these is started with one.
+            effort: launch.effort.as_deref().filter(|_| kind == ProviderKind::Aider),
+            permission: launch.permission_mode.as_deref().filter(|_| !restores_own).and_then(|m| provider.permission_preset(m)),
             add_dirs: &add_dirs,
             extra_args: &provider.args,
             mcp: None,
@@ -1750,7 +1805,9 @@ impl Terminals {
         self.update(entry, |r| {
             r.info.argv = display;
             r.transcript_path = None;
+            r.options_read = None;
             if let Some(a) = r.info.agent.as_mut() {
+                a.permission_mode = launch.permission_mode.clone();
                 a.session_id = session_id.clone();
                 a.state = AgentState::Starting;
                 a.attention = None;
@@ -1758,7 +1815,8 @@ impl Terminals {
             }
             true
         });
-        *entry.rt.lock() = AgentRt { pending_since: known.is_some().then_some(now), home, kimi_known: known, ..Default::default() };
+        let options = options::Watch::new(&provider, &launch);
+        *entry.rt.lock() = AgentRt { pending_since: known.is_some().then_some(now), home, kimi_known: known, options, ..Default::default() };
         let spec = pty::LaunchSpec { argv, cwd, env, cols: 0, rows: 0, redact: vec![] };
         self.launch(state, entry, spec, true).await?;
         if let Some(pty) = entry.running_pty() {
@@ -1996,7 +2054,9 @@ impl Terminals {
         let mut rec = entry.rec.lock();
         let title_locked = rec.title_locked;
         let mut new_title = None;
-        let out = {
+        let own = rec.info.agent.as_ref().map(|a| a.session_id.clone()).unwrap_or_default();
+        let followed = follow_codex(&mut rec, &mut entry.rt.lock().options, &own, &events);
+        let mut out = {
             let Some(agent) = rec.info.agent.as_mut() else { return };
             // Untitled sessions take their first prompt as title: the user's own words, without the
             // avatar brief that may follow them.
@@ -2025,6 +2085,7 @@ impl Terminals {
             }
             out
         };
+        out.changed |= followed;
         let mut changed = out.changed;
         if let Some(t) = new_title {
             rec.info.title = t;
@@ -2194,7 +2255,9 @@ impl Terminals {
         let Some(agent) = rec.info.agent.as_mut() else { return Ok(()) };
         let out = {
             let mut rt = entry.rt.lock();
-            hooks::apply_hook(agent, &mut rt, v, now)
+            let mut out = hooks::apply_hook(agent, &mut rt, v, now);
+            out.changed |= follow_mode(&mut rec, &mut rt, v);
+            out
         };
         let changed = note_transcript(&mut rec, out.transcript_path.clone()) || out.changed;
         if changed {
@@ -2238,6 +2301,7 @@ impl Terminals {
                 (info, rx)
             });
             hooks::sync_pending(agent, &rt);
+            follow_mode(&mut rec, &mut rt, v);
             drop(rt);
             note_transcript(&mut rec, out.transcript_path.clone());
             entry.meta_dirty.store(true, Ordering::Relaxed);
@@ -2402,11 +2466,34 @@ impl Terminals {
         }
     }
 
+    /// Options that are only on the screen (`options::Watch::screen`): ultracode switched while a turn
+    /// runs, which is in no record before the next prompt; Gemini's and Aider's.
+    fn check_screen_options(&self, entry: &Entry) {
+        if !entry.rt.lock().options.reads_screen() {
+            return;
+        }
+        let visible = pty::visible_text(&mut entry.screen.mirror(), usize::MAX);
+        let mut rec = entry.rec.lock();
+        let mut rt = entry.rt.lock();
+        let seen = rt.options.screen(&visible);
+        if !seen.is_empty() && follow_options(&mut rec, &mut rt.options, seen) {
+            drop(rt);
+            entry.meta_dirty.store(true, Ordering::Relaxed);
+            self.emit_locked("terminal.updated", entry, &rec);
+        }
+    }
+
     pub(crate) fn apply_status(&self, id: &str, v: &Value) -> Result<(), ApiError> {
         let entry = self.require(id)?;
         let mut rec = entry.rec.lock();
         let Some(agent) = rec.info.agent.as_mut() else { return Ok(()) };
-        if hooks::apply_status(agent, v) {
+        let mut changed = hooks::apply_status(agent, v);
+        {
+            let mut rt = entry.rt.lock();
+            let seen = rt.options.status(v);
+            changed |= follow_options(&mut rec, &mut rt.options, seen);
+        }
+        if changed {
             entry.meta_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
             self.emit_locked("terminal.updated", &entry, &rec);
         }
@@ -2458,6 +2545,7 @@ impl Terminals {
         let mut new_title: Option<String> = None;
         let mut changed = false;
         let mut attention = false;
+        let mut options = vec![];
         {
             let Some(agent) = rec.info.agent.as_mut() else { return };
             let mut rt = entry.rt.lock();
@@ -2486,7 +2574,9 @@ impl Terminals {
                             changed = true;
                         }
                     }
+                    Record::Option(c) => options.push(c),
                     Record::PermissionMode(m) => {
+                        options.push(options::Change::PermissionMode(m.clone()));
                         if agent.permission_mode.as_deref() != Some(m.as_str()) {
                             agent.permission_mode = Some(m);
                             changed = true;
@@ -2586,6 +2676,7 @@ impl Terminals {
             if hooks::sync_pending(agent, &rt) {
                 changed = true;
             }
+            changed |= follow_options(&mut rec, &mut rt.options, options);
         }
         if let Some(t) = new_title {
             if !title_locked && rec.info.title != t {
@@ -3070,6 +3161,71 @@ impl Terminals {
     }
 }
 
+/// Write what the user changed inside the session into the options it is started with again
+/// (`options`), and show ultracode as it is now. Returns whether anything changed.
+fn follow_options(rec: &mut store::Record, watch: &mut options::Watch, changes: impl IntoIterator<Item = options::Change>) -> bool {
+    let Some(launch) = rec.launch.as_mut() else { return false };
+    let name = launch.name.clone();
+    let mut changed = false;
+    for c in changes {
+        changed |= watch.apply(launch, c);
+    }
+    if changed {
+        if let Some(a) = rec.info.agent.as_mut().filter(|a| a.provider != ProviderKind::Claude) {
+            a.permission_mode = launch.permission_mode.clone();
+            // Codex's rollout says these itself (`codex::apply`).
+            if a.provider != ProviderKind::Codex {
+                (a.model, a.effort) = (launch.model.clone(), launch.effort.clone());
+            }
+        }
+        // The tab shows the name it was started with: it follows a `/rename`, unless it was renamed itself.
+        if let Some(new) = launch.name.as_ref().filter(|_| launch.name != name && name.as_deref() == Some(rec.info.title.as_str())) {
+            rec.info.title = new.clone();
+        }
+        if let Some(m) = rec.info.meta.as_object_mut() {
+            if launch.ultracode {
+                m.insert("ultracode".into(), json!(true));
+            } else {
+                m.remove("ultracode");
+            }
+        }
+    }
+    changed
+}
+
+/// The settings a Codex rollout names. What the session may do now is told as it is, also a mode it does
+/// not come back in (`options::Watch::set_mode`): what Workbench lets it start or run follows from it.
+fn follow_codex(rec: &mut store::Record, watch: &mut options::Watch, own: &str, events: &[codex::Event]) -> bool {
+    let mut changed = false;
+    for e in events {
+        match e {
+            codex::Event::Forked => watch.codex_fork(),
+            codex::Event::Settings(s) => {
+                let Some(launch) = rec.launch.as_ref() else { return changed };
+                let seen = watch.codex(launch, own, s);
+                let mode = seen.iter().find_map(|c| match c {
+                    options::Change::PermissionMode(m) => Some(m.clone()),
+                    _ => None,
+                });
+                changed |= follow_options(rec, watch, seen);
+                if let Some(a) = rec.info.agent.as_mut().filter(|a| mode.is_some() && a.permission_mode != mode) {
+                    a.permission_mode = mode;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// The permission mode a hook names: approving a plan, for one, is in no transcript record. A subagent
+/// may run in a mode of its own.
+fn follow_mode(rec: &mut store::Record, rt: &mut AgentRt, v: &Value) -> bool {
+    let mode = v.get("permission_mode").and_then(Value::as_str).filter(|_| !permission::from_subagent(v));
+    follow_options(rec, &mut rt.options, mode.map(|m| options::Change::PermissionMode(m.to_string())))
+}
+
 /// Follow the session to the transcript a hook names (`/clear`, fork, resume). A dev
 /// container session's transcript is a path in the container, not here.
 fn note_transcript(rec: &mut store::Record, path: Option<String>) -> bool {
@@ -3182,6 +3338,17 @@ async fn tail_loop(state: AppState, entry: Arc<Entry>, pty: Arc<pty::Pty>, mut p
         if !records.is_empty() {
             state.terminals.apply_records(&state, &entry, records);
         }
+        // Not worth a save of its own: it is saved with the next change, together with the options
+        // it led to, and reading a little again changes nothing.
+        // A session started again meanwhile reads for itself.
+        let ours = entry.pty.lock().as_ref().is_none_or(|p| Arc::ptr_eq(p, &pty));
+        if let Some(o) = offset.filter(|_| ours) {
+            let path = path.display().to_string();
+            let mut rec = entry.rec.lock();
+            if rec.transcript_path.as_deref() == Some(path.as_str()) {
+                rec.options_read = Some(options::ReadTo { path, offset: o.saturating_sub(lines.pending() as u64) });
+            }
+        }
         tick = tick.wrapping_add(1);
         if tick % 10 == 1 {
             check_bridge(&state, &entry, pty.pid).await;
@@ -3191,6 +3358,7 @@ async fn tail_loop(state: AppState, entry: Arc<Entry>, pty: Arc<pty::Pty>, mut p
         }
         if alive {
             state.terminals.check_permission_dialog(&entry);
+            state.terminals.check_screen_options(&entry);
         }
         if !alive {
             return;
@@ -3316,6 +3484,7 @@ async fn codex_loop(state: AppState, entry: Arc<Entry>, pty: Arc<pty::Pty>, mut 
             if let Some((id, path)) = state.terminals.codex_discover(&entry, &mut w).await {
                 tracing::debug!(terminal = %entry.id, "codex session {id}");
                 state.terminals.set_discovered(&entry, id, Some(path.display().to_string()));
+                entry.rec.lock().options_read = Some(options::ReadTo { path: path.display().to_string(), offset: 0 });
                 // Everything a new session's file holds is ours.
                 w.offset = Some(0);
                 w.path = Some(path);
@@ -3397,6 +3566,7 @@ async fn activity_loop(state: AppState, entry: Arc<Entry>, pty: Arc<pty::Pty>, m
                         entry.started.notify_one();
                     }
                 }
+                state.terminals.check_screen_options(&entry);
                 // Approval panels, questions and trust prompts look like a quiet spell.
                 state.terminals.check_screen_dialog(&entry, Some(act.state()));
                 n = n.wrapping_add(1);
@@ -3587,6 +3757,8 @@ mod tests {
             remote_control: true,
             restricted: false,
             ultracode: false,
+            ultracode_off: false,
+            can_bypass: false,
             avatar: false,
             add_dirs: vec!["/tmp/x".into()],
         }
@@ -3739,6 +3911,13 @@ mod tests {
         let mut off = session_settings("u", "t", None, false, None);
         launch_settings(&mut off, &AgentLaunch::default(), false);
         assert!(off.get("ultracode").is_none(), "off is the absence of the key, so the user's own setting applies");
+        let mut said = json!({});
+        launch_settings(&mut said, &AgentLaunch { ultracode_off: true, ..Default::default() }, false);
+        assert_eq!(said["ultracode"], false, "switched off in the session: the user's own setting does not bring it back");
+        // A session started without asking and now in another mode can go back, and only such a one.
+        let free = |l: &AgentLaunch| build_argv("claude", &SessionArg::New("i".into()), Path::new("s"), Path::new("m"), l, None).contains(&"--allow-dangerously-skip-permissions".to_string());
+        let left = AgentLaunch { can_bypass: true, permission_mode: Some("plan".into()), ..Default::default() };
+        assert!(free(&left) && !free(&AgentLaunch { restricted: true, ..left.clone() }) && !free(&AgentLaunch { can_bypass: false, ..left }));
 
         let dir = tempfile::tempdir().unwrap();
         let p = project(dir.path(), "");
@@ -3748,7 +3927,8 @@ mod tests {
         assert!(resolve_launch(&prov("claude"), &c, &p, &ask).unwrap().ultracode);
         // Never a default, and `false` is the same as not asking.
         assert!(!resolve_launch(&prov("claude"), &c, &p, &AgentRequest::default()).unwrap().ultracode);
-        assert!(!resolve_launch(&prov("claude"), &c, &p, &AgentRequest { ultracode: Some(false), ..Default::default() }).unwrap().ultracode);
+        let off = resolve_launch(&prov("claude"), &c, &p, &AgentRequest { ultracode: Some(false), ..Default::default() }).unwrap();
+        assert!(!off.ultracode && off.ultracode_off, "said: a session moved here had it switched off");
         // It combines with any effort and permission mode, and another CLI says it has none.
         let all = AgentRequest { ultracode: Some(true), effort: Some("low".into()), permission_mode: Some("plan".into()), ..Default::default() };
         let l = resolve_launch(&prov("claude"), &c, &p, &all).unwrap();

@@ -700,7 +700,7 @@ async fn typing_into_a_claude_dialog_through_input_is_refused() {
         meta: json!({}),
         lingering: 0,
     };
-    let rec = super::store::Record { info, launch: None, title_locked: true, transcript_path: None, was_running: false, aider_history: None };
+    let rec = super::store::Record { info, launch: None, title_locked: true, transcript_path: None, options_read: None, was_running: false, aider_history: None };
     let entry = t.insert(rec, super::AGENT_SCROLLBACK);
     let launch = super::pty::LaunchSpec {
         argv: python_argv("import sys\nfor l in sys.stdin:\n    sys.stdout.write(l)\n    sys.stdout.flush()"),

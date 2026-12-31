@@ -111,6 +111,60 @@ pub enum Event {
     Usage { usage: super::TokenUsage, at: Option<i64> },
     /// The turn failed because the account is at its usage limit (the error's text).
     UsageLimit(String),
+    /// What the session runs with (`options::Watch::codex`).
+    Settings(Settings),
+    /// The file is a fork's: it may begin with a copy of the other conversation.
+    Forked,
+}
+
+/// The settings of a `turn_context` or a `thread_settings_applied` record. Checked against the source
+/// of 0.157.1 and 0.180.0 (`protocol.rs`): Codex writes the second when a setting changes, turn or not,
+/// and when it resumes with other settings than the file's last ones.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Settings {
+    /// From `thread_settings_applied`, and the thread it is about (a copied one names another).
+    pub applied: bool,
+    pub thread: Option<String>,
+    pub model: Option<String>,
+    /// `None`: the model's default.
+    pub effort: Option<String>,
+    /// Plan mode has an effort of its own.
+    pub plan: bool,
+    /// The permission preset it amounts to; `None` for any other combination.
+    pub mode: Option<&'static str>,
+}
+
+impl Settings {
+    fn of(p: &Value, applied: bool) -> Self {
+        let s = |k: &str| p.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+        Settings {
+            applied,
+            thread: None,
+            model: s("model").map(str::to_string),
+            effort: s(if applied { "reasoning_effort" } else { "effort" }).map(str::to_string),
+            plan: p.pointer("/collaboration_mode/mode").and_then(Value::as_str) == Some("plan"),
+            mode: preset_of(p),
+        }
+    }
+}
+
+/// The preset (`providers::CODEX_MODES`) of a record's approval policy and sandbox. A profile of the
+/// user's own, or one that extends a built-in one, is none.
+fn preset_of(p: &Value) -> Option<&'static str> {
+    let at = |k: &str| p.pointer(k).and_then(Value::as_str);
+    let sandbox = match p.get("active_permission_profile").filter(|a| !a.is_null()) {
+        Some(a) if a.get("extends").is_some_and(|e| !e.is_null()) => return None,
+        Some(_) => at("/active_permission_profile/id")?,
+        // Older records have the policy itself.
+        None => at("/sandbox_policy/type")?,
+    };
+    match (at("/approval_policy")?, sandbox) {
+        ("on-request" | "on-failure", ":read-only" | "read-only") => Some("read-only"),
+        ("on-request" | "on-failure", ":workspace" | "workspace-write") => Some("workspace-write"),
+        ("never", ":workspace" | "workspace-write") => Some("never-ask"),
+        ("never", ":danger-full-access" | "danger-full-access") => Some("bypass"),
+        _ => None,
+    }
 }
 
 fn user_text(p: &Value) -> Option<String> {
@@ -196,8 +250,13 @@ pub fn parse_line(line: &[u8]) -> Vec<Event> {
                 }
                 out
             }
+            Some("thread_settings_applied") => match p.get("thread_settings") {
+                Some(t) => vec![Event::Settings(Settings { thread: s("thread_id").map(str::to_string), ..Settings::of(t, true) })],
+                None => vec![],
+            },
             _ => vec![],
         },
+        Some("session_meta") if s("forked_from_id").is_some() => vec![Event::Forked],
         Some("turn_context") => {
             let mut out = vec![];
             if let Some(m) = s("model").filter(|m| !m.is_empty()) {
@@ -206,6 +265,7 @@ pub fn parse_line(line: &[u8]) -> Vec<Event> {
             if let Some(e) = s("effort").filter(|e| !e.is_empty()) {
                 out.push(Event::Effort(clean_line(e, 20)));
             }
+            out.push(Event::Settings(Settings::of(p, false)));
             out
         }
         _ => vec![],
@@ -320,7 +380,7 @@ pub fn apply(agent: &mut super::AgentInfo, t: &mut Tracker, events: Vec<Event>, 
             }
             // Account usage is kept apart from the session (`Terminals::note_codex_usage`);
             // tokens are added up from the same events in `Terminals::apply_codex`.
-            Event::RateLimits(_) | Event::Usage { .. } | Event::UsageLimit(_) => {}
+            Event::RateLimits(_) | Event::Usage { .. } | Event::UsageLimit(_) | Event::Settings(_) | Event::Forked => {}
         }
     }
     out
@@ -756,7 +816,11 @@ mod tests {
         );
         assert_eq!(
             parse_line(br#"{"type":"turn_context","payload":{"cwd":"/w","model":"gpt-5.5","effort":"high","approval_policy":"on-request"}}"#),
-            vec![Event::Model("gpt-5.5".into()), Event::Effort("high".into())]
+            vec![
+                Event::Model("gpt-5.5".into()),
+                Event::Effort("high".into()),
+                Event::Settings(Settings { model: Some("gpt-5.5".into()), effort: Some("high".into()), ..Default::default() }),
+            ]
         );
         assert_eq!(
             parse_line(br#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":25840},"model_context_window":258400}}}"#),

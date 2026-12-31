@@ -99,6 +99,8 @@ pub enum Record {
     /// record's timestamp, so a stale interrupt cannot undo a newer hook state.
     Interrupted { at: Option<i64> },
     PermissionMode(String),
+    /// The user changed an option of the session in it.
+    Option(super::options::Change),
     Model(String),
     /// `cost-state`: the session's running cost (a fallback when our status line is
     /// not installed because the user has their own).
@@ -108,6 +110,28 @@ pub enum Record {
     /// An assistant message's token usage (the message id dedupes split records; a
     /// sub-agent's sidechain message counts too, since the account pays for it).
     Usage { id: String, model: String, at: Option<i64>, usage: TokenUsage },
+}
+
+impl Record {
+    /// What this record says about the options the session runs with.
+    pub fn option(self) -> Option<super::options::Change> {
+        match self {
+            Record::Option(c) => Some(c),
+            Record::PermissionMode(m) => Some(super::options::Change::PermissionMode(m)),
+            _ => None,
+        }
+    }
+}
+
+/// A record's own timestamp (ms).
+pub fn line_time(line: &[u8]) -> Option<i64> {
+    #[derive(serde::Deserialize)]
+    struct Stamp<'a> {
+        #[serde(borrow)]
+        timestamp: Option<std::borrow::Cow<'a, str>>,
+    }
+    let s: Stamp = serde_json::from_slice(line).ok()?;
+    chrono::DateTime::parse_from_rfc3339(&s.timestamp?).ok().map(|d| d.timestamp_millis())
 }
 
 /// An assistant record's `message.usage` (input, cache read, cache write, output). A
@@ -161,7 +185,9 @@ pub fn parse_line(line: &[u8]) -> Vec<Record> {
             .filter(|c| c.is_finite() && *c >= 0.0)
             .map(|c| vec![Record::Cost(c)])
             .unwrap_or_default(),
+        Some("custom-title" | "attachment") => super::options::of_record(&v).into_iter().map(Record::Option).collect(),
         Some("system") => match s("subtype") {
+            Some("local_command") => super::options::of_record(&v).into_iter().map(Record::Option).collect(),
             Some("bridge_status") => s("url")
                 .filter(|u| u.starts_with("https://claude.ai/"))
                 .map(|u| vec![Record::RemoteUrl(u.to_string())])
@@ -197,6 +223,9 @@ pub fn parse_line(line: &[u8]) -> Vec<Record> {
             } else {
                 vec![Record::TurnStarted]
             };
+            // A prompt goes in with the mode the session is in then.
+            out.extend(s("permissionMode").map(|m| Record::PermissionMode(m.to_string())));
+            out.extend(super::options::of_record(&v).into_iter().map(Record::Option));
             for b in content.as_array().into_iter().flatten() {
                 if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                     if let Some(id) = b.get("tool_use_id").and_then(Value::as_str).filter(|id| !id.is_empty() && id.len() <= 200) {
@@ -287,6 +316,11 @@ impl LineBuffer {
             self.partial.clear();
             self.partial.resize(Self::MAX_LINE + 1, b' ');
         }
+    }
+
+    /// Bytes held back: the start of a line that is not complete yet.
+    pub fn pending(&self) -> usize {
+        self.partial.len()
     }
 
     pub fn clear(&mut self) {
